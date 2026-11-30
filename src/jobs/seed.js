@@ -14,6 +14,7 @@ const {
   Account,
   ExpenseCategory,
   Counter,
+  StorageTank,
 } = require('../models');
 const { buildPermissionCatalog, SUPER_ADMIN_ROLE_NAME } = require('../constants/permissions');
 
@@ -125,6 +126,17 @@ async function seedMasters({ resetCylinders = false } = {}) {
       isActive: true,
     });
   }
+
+  await upsert(StorageTank, { tankCode: 'TNK-001' }, {
+    tankCode: 'TNK-001',
+    tankName: 'Main Storage Tank',
+    capacityKg: 50000,
+    currentQuantityKg: 0,
+    minimumSafeQuantityKg: 0,
+    maximumSafeQuantityKg: 50000,
+    tankStatus: 'operational',
+    locationDescription: 'Plant storage tank',
+  });
 }
 
 async function seed() {
