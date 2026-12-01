@@ -59,6 +59,31 @@ const salePayment = z.object({
   referenceNumber: z.string().trim().max(80).optional(),
 });
 
+const saleReceiptLine = z.object({
+  accountId: optionalAccountId,
+  paymentMethod: optionalPaymentMethod,
+  amount: nonNegative.optional(),
+  paymentAmount: nonNegative.optional(),
+  referenceNumber: z.string().trim().max(80).optional(),
+}).superRefine((line, ctx) => {
+  const amount = Number(line.amount ?? line.paymentAmount ?? 0);
+  if (!(amount > 0)) return;
+  if (!line.accountId) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['accountId'],
+      message: 'accountId is required when amount is greater than 0',
+    });
+  }
+  if (!line.paymentMethod) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['paymentMethod'],
+      message: 'paymentMethod is required when amount is greater than 0',
+    });
+  }
+});
+
 const saleAccountFields = {
   accountId: optionalAccountId,
   paymentAccountId: optionalAccountId,
@@ -89,6 +114,7 @@ const sale = {
       internalRemarks: z.string().trim().max(500).optional(),
       saveAsDraft: z.boolean().optional(),
       payment: salePayment.optional(),
+      payments: z.array(saleReceiptLine).optional(),
     }),
   }),
   update: z.object({

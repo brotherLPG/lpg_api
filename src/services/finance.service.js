@@ -451,6 +451,43 @@ function pickSaleReferenceNumber(body) {
   return undefined;
 }
 
+function normalizeSaleReceipts(body) {
+  if (!Array.isArray(body?.payments)) {
+    const amountPaid = roundMoney(body?.amountPaid ?? body?.payment?.paymentAmount ?? 0);
+    if (amountPaid <= 0) return [];
+    return [{
+      accountId: pickSaleAccountId(body),
+      paymentMethod: pickSalePaymentMethod(body),
+      amount: amountPaid,
+      referenceNumber: pickSaleReferenceNumber(body) || '',
+    }];
+  }
+
+  return body.payments
+    .map((line) => ({
+      accountId: line?.accountId || null,
+      paymentMethod: line?.paymentMethod || null,
+      amount: roundMoney(line?.amount ?? line?.paymentAmount ?? 0),
+      referenceNumber: line?.referenceNumber || '',
+    }))
+    .filter((line) => line.amount > 0);
+}
+
+function headerFromReceipts(body, receipts) {
+  if (!receipts.length) {
+    return {
+      paymentMethod: pickSalePaymentMethod(body),
+      referenceNumber: pickSaleReferenceNumber(body) || '',
+    };
+  }
+  const methods = [...new Set(receipts.map((line) => line.paymentMethod).filter(Boolean))];
+  const references = [...new Set(receipts.map((line) => line.referenceNumber).filter(Boolean))];
+  return {
+    paymentMethod: methods.length === 1 ? methods[0] : receipts[0].paymentMethod,
+    referenceNumber: references.length === 1 ? references[0] : (receipts[0].referenceNumber || ''),
+  };
+}
+
 function paymentMethodForAccount(account, explicit) {
   if (explicit) return explicit;
   if (account?.accountType === 'bank') return 'bank';
@@ -732,6 +769,33 @@ function withReceiptAccount(sale, payment) {
   };
 }
 
+function mapSaleReceipt(payment) {
+  const account = payment?.accountId && typeof payment.accountId === 'object' ? payment.accountId : null;
+  const paymentMethod = payment?.paymentMethod || '';
+  return {
+    _id: payment._id,
+    paymentNumber: payment.paymentNumber,
+    accountId: account?._id || payment.accountId || null,
+    accountName: account ? accountLabel(account) : '',
+    paymentMethod,
+    paymentMethodLabel: paymentMethod ? paymentMethodLabel(paymentMethod) : '',
+    amount: roundMoney(payment.paymentAmount),
+    referenceNumber: payment.referenceNumber || '',
+  };
+}
+
+async function listSaleReceipts(saleId) {
+  if (!saleId) return [];
+  const payments = await Payment.find({
+    saleId,
+    paymentType: 'receive',
+  })
+    .sort({ createdAt: 1 })
+    .populate('accountId', 'accountCode accountName accountType')
+    .lean();
+  return payments.map(mapSaleReceipt);
+}
+
 async function attachReceiptAccounts(sales) {
   const receipts = await receiptAccountsBySaleIds(sales.map((sale) => sale._id).filter(Boolean));
   return sales.map((sale) => withReceiptAccount(sale, receipts.get(String(sale._id))));
@@ -854,7 +918,13 @@ async function loadSale(id) {
   if (!doc) throw new ApiError(404, 'Sale not found');
   const plain = typeof doc.toObject === 'function' ? doc.toObject() : doc;
   const [sale] = await attachReceiptAccounts([toSaleItem(plain)]);
-  return sale;
+  const receipts = await listSaleReceipts(sale._id);
+  const methods = new Set(receipts.map((line) => line.paymentMethod).filter(Boolean));
+  return {
+    ...sale,
+    receipts,
+    ...(methods.size > 1 ? { paymentMethodLabel: 'Split' } : {}),
+  };
 }
 
 async function getSaleById(id) {
@@ -2167,7 +2237,9 @@ async function createSale(body, req) {
     const isDraft = body.saveAsDraft === true;
     const lineItems = await buildSaleLines(body.lineItems, session);
     const totals = totalsFromLines(lineItems, body.tradeDiscountAmount);
-    const amountPaid = roundMoney(body.amountPaid ?? body.payment?.paymentAmount ?? 0);
+    const receiptLines = normalizeSaleReceipts(body);
+    const amountPaid = roundMoney(receiptLines.reduce((sum, line) => sum + line.amount, 0));
+    const headerPayment = headerFromReceipts(body, receiptLines);
     const applyCredit = !isDraft && body.applyCustomerCredit !== false;
     let creditToApply = 0;
     let creditSales = [];
@@ -2220,8 +2292,8 @@ async function createSale(body, req) {
           outstandingAmount: initialBalances.outstandingAmount,
           paymentStatus: initialBalances.paymentStatus,
           saleStatus: isDraft ? 'draft' : 'confirmed',
-          paymentMethod: pickSalePaymentMethod(body),
-          referenceNumber: pickSaleReferenceNumber(body) || '',
+          paymentMethod: headerPayment.paymentMethod,
+          referenceNumber: headerPayment.referenceNumber || '',
           createdByUserId: req.user._id,
           remarks: body.remarks || body.internalRemarks || '',
           ...(operationId ? { clientOperationId: operationId } : {}),
@@ -2230,17 +2302,19 @@ async function createSale(body, req) {
       { session }
     );
 
-    if (!isDraft && amountPaid > 0) {
-      await postSaleReceipt({
-        sale,
-        customerId: customer._id,
-        amount: amountPaid,
-        accountId: pickSaleAccountId(body),
-        paymentMethod: pickSalePaymentMethod(body),
-        paymentDate: body.invoiceDate,
-        referenceNumber: pickSaleReferenceNumber(body),
-        userId: req.user._id,
-      }, session);
+    if (!isDraft) {
+      for (const line of receiptLines) {
+        await postSaleReceipt({
+          sale,
+          customerId: customer._id,
+          amount: line.amount,
+          accountId: line.accountId,
+          paymentMethod: line.paymentMethod,
+          paymentDate: body.invoiceDate,
+          referenceNumber: line.referenceNumber,
+          userId: req.user._id,
+        }, session);
+      }
     }
 
     if (!isDraft && applyCredit) {
