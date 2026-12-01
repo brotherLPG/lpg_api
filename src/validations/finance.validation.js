@@ -235,15 +235,33 @@ const payment = {
       supplierId: objectId.optional(),
       saleId: objectId.optional(),
       lpgReceiptId: objectId.optional(),
-      accountId: objectId,
-      paymentAmount: positiveAmount,
-      paymentMethod: z.enum(PAYMENT_METHODS),
+      accountId: objectId.optional(),
+      paymentAmount: positiveAmount.optional(),
+      paymentMethod: z.enum(PAYMENT_METHODS).optional(),
       paymentDate: z.coerce.date(),
       referenceNumber: z.string().trim().max(80).optional(),
       remarks: z.string().trim().max(500).optional(),
       allocations: z.array(paymentAllocation).optional(),
+      payments: z.array(z.object({
+        accountId: objectId,
+        paymentMethod: z.enum(PAYMENT_METHODS),
+        amount: positiveAmount,
+        referenceNumber: z.string().trim().max(80).optional(),
+      })).optional(),
       saveAsDraft: z.boolean().optional(),
     }).superRefine((data, ctx) => {
+      const lines = Array.isArray(data.payments) ? data.payments : [];
+      if (!lines.length) {
+        if (!data.accountId) {
+          ctx.addIssue({ code: 'custom', message: 'accountId is required', path: ['accountId'] });
+        }
+        if (!data.paymentAmount) {
+          ctx.addIssue({ code: 'custom', message: 'paymentAmount is required', path: ['paymentAmount'] });
+        }
+        if (!data.paymentMethod) {
+          ctx.addIssue({ code: 'custom', message: 'paymentMethod is required', path: ['paymentMethod'] });
+        }
+      }
       const paymentType = data.paymentType || data.direction;
       if (!paymentType) {
         ctx.addIssue({ code: 'custom', message: 'paymentType or direction is required', path: ['paymentType'] });

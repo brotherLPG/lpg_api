@@ -1396,6 +1396,50 @@ function paymentTypeOf(body) {
   return body.paymentType || body.direction;
 }
 
+function paymentSourceLines(body) {
+  if (Array.isArray(body?.payments) && body.payments.length) {
+    return body.payments
+      .map((line) => ({
+        accountId: line?.accountId || null,
+        paymentMethod: line?.paymentMethod || 'cash',
+        amount: roundMoney(line?.amount ?? line?.paymentAmount ?? 0),
+        referenceNumber: line?.referenceNumber || body.referenceNumber || '',
+      }))
+      .filter((line) => line.amount > 0);
+  }
+  return [{
+    accountId: body?.accountId || null,
+    paymentMethod: body?.paymentMethod || 'cash',
+    amount: roundMoney(body?.paymentAmount),
+    referenceNumber: body?.referenceNumber || '',
+  }];
+}
+
+function distributePaymentAllocations(loaded, lines) {
+  const pool = (loaded || []).map((item) => ({
+    sale: item.sale,
+    receipt: item.receipt,
+    remaining: item.amountApplied,
+  }));
+  return lines.map((line) => {
+    let budget = line.amount;
+    const slice = [];
+    while (budget > 0.009 && pool.length) {
+      const next = pool[0];
+      const take = roundMoney(Math.min(budget, next.remaining));
+      if (take <= 0) {
+        pool.shift();
+        continue;
+      }
+      slice.push({ sale: next.sale, receipt: next.receipt, amountApplied: take });
+      next.remaining = roundMoney(next.remaining - take);
+      budget = roundMoney(budget - take);
+      if (next.remaining <= 0.009) pool.shift();
+    }
+    return slice;
+  });
+}
+
 function paymentAllocationsOf(doc) {
   if (Array.isArray(doc.allocations) && doc.allocations.length) {
     return doc.allocations;
@@ -3059,84 +3103,109 @@ async function createPayment(body, req) {
       throw new ApiError(400, 'supplierId is required when paymentType is pay');
     }
     if (supplierId) await assertSupplier(supplierId, session);
-    await assertAccount(body.accountId, session);
+
+    const sourceLines = paymentSourceLines(body);
+    if (!sourceLines.length || sourceLines.some((line) => !line.accountId)) {
+      throw new ApiError(400, 'Each payment amount needs an account');
+    }
+    const paymentAmount = roundMoney(sourceLines.reduce((sum, line) => sum + line.amount, 0));
+    for (const line of sourceLines) {
+      await assertAccount(line.accountId, session);
+    }
 
     const loadedAllocations = await loadAndValidateAllocations(
       allocations,
-      { customerId, supplierId, paymentAmount: body.paymentAmount, paymentType },
+      { customerId, supplierId, paymentAmount, paymentType },
       session
     );
+    const allocationSlices = distributePaymentAllocations(loadedAllocations, sourceLines);
 
-    if (!isDraft) {
-      await postPaymentEffects({
-        paymentType,
-        accountId: body.accountId,
-        paymentAmount: body.paymentAmount,
-        allocations: loadedAllocations,
-        accountVerified: true,
-      }, session);
-    }
+    let firstId = null;
+    for (let index = 0; index < sourceLines.length; index += 1) {
+      const line = sourceLines[index];
+      const lineAllocations = allocationSlices[index];
+      if (paymentType === 'refund' && !lineAllocations.length) {
+        throw new ApiError(400, 'Each refund amount must apply to a sale with refund due');
+      }
+      const storedAllocations = lineAllocations.map((item) => ({
+        saleId: item.sale?._id || null,
+        lpgReceiptId: item.receipt?._id || null,
+        amountApplied: item.amountApplied,
+      }));
 
-    const invoices = loadedAllocations.map((item) => {
-      const doc = item.sale || item.receipt;
-      return {
-        _id: doc._id,
-        invoiceNumber: item.sale?.invoiceNumber || item.receipt?.receiptNumber,
-        receiptNumber: item.receipt?.receiptNumber,
-        outstandingAmount: (item.sale?.outstandingAmount ?? item.receipt?.outstandingAmount ?? 0)
-          + (isDraft ? 0 : item.amountApplied),
-      };
-    });
-    const remarks = body.remarks || buildAllocationRemarks(allocations, invoices, body.paymentAmount);
-    const paymentYear = new Date().getFullYear();
-    const paymentNumber = body.paymentNumber
-      ? await assignNumber(Payment, 'paymentNumber', `PAY-${paymentYear}`, body.paymentNumber, session, 4)
-      : await nextPaymentNumber(session);
-
-    const [doc] = await Payment.create(
-      [
-        {
-          paymentNumber,
+      if (!isDraft) {
+        await postPaymentEffects({
           paymentType,
-          customerId,
-          supplierId,
-          saleId: allocations[0]?.saleId || null,
-          lpgReceiptId: allocations[0]?.lpgReceiptId || null,
-          allocations,
-          accountId: body.accountId,
-          paymentAmount: body.paymentAmount,
-          paymentMethod: body.paymentMethod || 'cash',
-          paymentDate: resolveBusinessDate(body.paymentDate),
-          paymentStatus: isDraft ? 'pending' : 'recorded',
-          referenceNumber: body.referenceNumber || '',
-          remarks,
-          receivedOrPaidByUserId: req.user._id,
-          ...(operationId ? { clientOperationId: operationId } : {}),
-        },
-      ],
-      { session }
-    );
+          accountId: line.accountId,
+          paymentAmount: line.amount,
+          allocations: lineAllocations,
+          accountVerified: true,
+        }, session);
+      }
 
-    await writeAudit({
-      req,
-      session,
-      actionName: 'create',
-      moduleName: 'payments',
-      entityName: 'Payment',
-      entityId: doc._id,
-      newValues: { paymentNumber, paymentType, paymentAmount: body.paymentAmount, paymentStatus: doc.paymentStatus },
-    });
+      const invoices = lineAllocations.map((item) => {
+        const target = item.sale || item.receipt;
+        return {
+          _id: target._id,
+          invoiceNumber: item.sale?.invoiceNumber || item.receipt?.receiptNumber,
+          receiptNumber: item.receipt?.receiptNumber,
+          outstandingAmount: (item.sale?.outstandingAmount ?? item.receipt?.outstandingAmount ?? 0)
+            + (isDraft ? 0 : item.amountApplied),
+        };
+      });
+      const remarks = body.remarks || buildAllocationRemarks(storedAllocations, invoices, line.amount);
+      const paymentYear = new Date().getFullYear();
+      const paymentNumber = index === 0 && body.paymentNumber
+        ? await assignNumber(Payment, 'paymentNumber', `PAY-${paymentYear}`, body.paymentNumber, session, 4)
+        : await nextPaymentNumber(session);
+
+      const [doc] = await Payment.create(
+        [
+          {
+            paymentNumber,
+            paymentType,
+            customerId,
+            supplierId,
+            saleId: storedAllocations[0]?.saleId || null,
+            lpgReceiptId: storedAllocations[0]?.lpgReceiptId || null,
+            allocations: storedAllocations,
+            accountId: line.accountId,
+            paymentAmount: line.amount,
+            paymentMethod: line.paymentMethod || 'cash',
+            paymentDate: resolveBusinessDate(body.paymentDate),
+            paymentStatus: isDraft ? 'pending' : 'recorded',
+            referenceNumber: line.referenceNumber || '',
+            remarks,
+            receivedOrPaidByUserId: req.user._id,
+            ...(operationId && index === 0 ? { clientOperationId: operationId } : {}),
+          },
+        ],
+        { session }
+      );
+
+      await writeAudit({
+        req,
+        session,
+        actionName: 'create',
+        moduleName: 'payments',
+        entityName: 'Payment',
+        entityId: doc._id,
+        newValues: { paymentNumber, paymentType, paymentAmount: line.amount, paymentStatus: doc.paymentStatus },
+      });
+
+      if (!firstId) firstId = doc._id;
+    }
 
     if (operationId) {
       await remember(session, {
         operationId,
         entity: 'payments',
         action: 'create',
-        entityId: doc._id,
+        entityId: firstId,
       });
     }
 
-    return doc._id;
+    return firstId;
     });
   } catch (error) {
     if (operationId && isOperationConflict(error)) {
