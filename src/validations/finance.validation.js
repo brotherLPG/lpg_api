@@ -368,6 +368,7 @@ const expense = {
     accountId: objectId.optional(),
     expenseStatus: z.enum(EXPENSE_STATUS_VALUES).optional(),
     status: z.enum(EXPENSE_STATUS_VALUES).optional(),
+    paymentMethod: z.enum(PAYMENT_METHODS).optional(),
     startDate: z.coerce.date().optional(),
     endDate: z.coerce.date().optional(),
   }),

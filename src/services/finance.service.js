@@ -2144,29 +2144,22 @@ function toExpenseItem(doc) {
   };
 }
 
-function currentMonthRange() {
-  const start = new Date();
-  start.setDate(1);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(start);
-  end.setMonth(end.getMonth() + 1);
-  return { $gte: start, $lt: end };
-}
-
 async function nextExpenseNumber(session) {
   return nextSequentialCode(Expense, 'expenseNumber', 'EXP', 4, session);
 }
 
 async function expenseSummary(filter = {}) {
-  const monthMatch = { ...filter };
-  if (!filter.expenseDate) monthMatch.expenseDate = currentMonthRange();
-  const [totals, byCategory] = await Promise.all([
+  const [totals, byStatus, byCategory] = await Promise.all([
     Expense.aggregate([
-      { $match: monthMatch },
+      { $match: filter },
       { $group: { _id: null, amount: { $sum: '$expenseAmount' }, count: { $sum: 1 } } },
     ]),
     Expense.aggregate([
-      { $match: monthMatch },
+      { $match: filter },
+      { $group: { _id: '$expenseStatus', amount: { $sum: '$expenseAmount' }, count: { $sum: 1 } } },
+    ]),
+    Expense.aggregate([
+      { $match: filter },
       { $group: { _id: '$expenseCategoryId', amount: { $sum: '$expenseAmount' }, count: { $sum: 1 } } },
       { $sort: { amount: -1 } },
     ]),
@@ -2178,9 +2171,21 @@ async function expenseSummary(filter = {}) {
     .lean();
   const categoryMap = new Map(categories.map((item) => [String(item._id), item]));
 
+  const statusMap = new Map(byStatus.map((row) => [row._id, row]));
+  const paid = statusMap.get('paid') || {};
+  const pending = statusMap.get('pending') || {};
+  const totalAmount = roundMoney(totals[0]?.amount);
+  const totalCount = totals[0]?.count || 0;
+
   return {
-    thisMonthTotalAmount: roundMoney(totals[0]?.amount),
-    thisMonthCount: totals[0]?.count || 0,
+    totalAmount,
+    totalCount,
+    paidAmount: roundMoney(paid.amount),
+    paidCount: paid.count || 0,
+    pendingAmount: roundMoney(pending.amount),
+    pendingCount: pending.count || 0,
+    thisMonthTotalAmount: totalAmount,
+    thisMonthCount: totalCount,
     categoryCards: byCategory.map((row) => {
       const category = categoryMap.get(String(row._id));
       return {
@@ -2194,13 +2199,74 @@ async function expenseSummary(filter = {}) {
   };
 }
 
+function expenseTrendMatch(query = {}) {
+  const filter = {};
+  if (query.expenseCategoryId) filter.expenseCategoryId = asObjectId(query.expenseCategoryId);
+  if (query.paidFromAccountId || query.accountId) {
+    filter.paidFromAccountId = asObjectId(query.paidFromAccountId || query.accountId);
+  }
+  if (query.paymentMethod) filter.paymentMethod = query.paymentMethod;
+  const expenseStatus = query.expenseStatus || query.status;
+  if (expenseStatus) filter.expenseStatus = expenseStatus;
+  return filter;
+}
+
+async function expenseThreeMonthTrend(query = {}) {
+  const now = new Date();
+  const specs = [
+    { key: 'third', monthsAgo: 2 },
+    { key: 'previous', monthsAgo: 1 },
+    { key: 'current', monthsAgo: 0 },
+  ];
+  const windows = specs.map((spec) => {
+    const start = new Date(now.getFullYear(), now.getMonth() - spec.monthsAgo, 1);
+    start.setHours(0, 0, 0, 0);
+    const end = new Date(start.getFullYear(), start.getMonth() + 1, 1);
+    const daysInMonth = new Date(start.getFullYear(), start.getMonth() + 1, 0).getDate();
+    return {
+      ...spec,
+      start,
+      end,
+      limit: spec.monthsAgo === 0 ? now.getDate() : daysInMonth,
+      label: start.toLocaleDateString('en-GB', { month: 'short', year: 'numeric' }),
+    };
+  });
+  const match = expenseTrendMatch(query);
+  match.expenseDate = { $gte: windows[0].start, $lt: windows[windows.length - 1].end };
+  const docs = await Expense.find(match).select('expenseDate expenseAmount').lean();
+  const buckets = new Map();
+  for (const doc of docs) {
+    const date = new Date(doc.expenseDate);
+    if (Number.isNaN(date.getTime())) continue;
+    const key = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+    buckets.set(key, (buckets.get(key) || 0) + (Number(doc.expenseAmount) || 0));
+  }
+
+  return {
+    series: windows.map((window) => {
+      const points = [];
+      for (let day = 1; day <= window.limit; day += 1) {
+        const key = `${window.start.getFullYear()}-${window.start.getMonth()}-${day}`;
+        points.push({ day, amount: roundMoney(buckets.get(key) || 0) });
+      }
+      return {
+        key: window.key,
+        label: window.label,
+        total: roundMoney(points.reduce((sum, point) => sum + point.amount, 0)),
+        points,
+      };
+    }),
+  };
+}
+
 async function listExpenses(query) {
   const { page, limit, skip } = parsePagination(query);
   const filter = applyDateRange({}, 'expenseDate', query);
-  if (query.expenseCategoryId) filter.expenseCategoryId = query.expenseCategoryId;
+  if (query.expenseCategoryId) filter.expenseCategoryId = asObjectId(query.expenseCategoryId);
   if (query.paidFromAccountId || query.accountId) {
-    filter.paidFromAccountId = query.paidFromAccountId || query.accountId;
+    filter.paidFromAccountId = asObjectId(query.paidFromAccountId || query.accountId);
   }
+  if (query.paymentMethod) filter.paymentMethod = query.paymentMethod;
   const expenseStatus = query.expenseStatus || query.status;
   if (expenseStatus) filter.expenseStatus = expenseStatus;
 
@@ -2214,21 +2280,24 @@ async function listExpenses(query) {
       { remarks: regex },
     ];
   }
+  const summaryFilter = { ...filter };
 
   const findQuery = populateQuery(
     Expense.find(filter).sort({ expenseDate: -1, createdAt: -1 }).skip(skip).limit(limit),
     EXPENSE_POPULATE
   );
-  const [items, total, summary, categories] = await Promise.all([
+  const [items, total, summary, categories, trend] = await Promise.all([
     findQuery.lean(),
     Expense.countDocuments(filter),
-    expenseSummary(filter),
+    expenseSummary(summaryFilter),
     ExpenseCategory.find({ isActive: true }).select('categoryCode categoryName').sort({ categoryName: 1 }).lean(),
+    expenseThreeMonthTrend(query),
   ]);
 
   return {
     ...paginated(items.map(toExpenseItem), total, page, limit),
     summary,
+    trend,
     meta: {
       statuses: EXPENSE_STATUSES,
       paymentMethods: PAYMENT_METHOD_OPTIONS,
