@@ -1,6 +1,10 @@
 const Sale = require('../models/sale.model');
 const Payment = require('../models/payment.model');
 const InventoryItem = require('../models/inventoryItem.model');
+const LPGReceipt = require('../models/lpgReceipt.model');
+const SalesReturn = require('../models/salesReturn.model');
+const Customer = require('../models/customer.model');
+const CylinderType = require('../models/cylinderType.model');
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sept', 'Oct', 'Nov', 'Dec'];
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -450,18 +454,263 @@ async function buildRecentPayments(limit = 5) {
   };
 }
 
+function kgFromLinesPipeline(sourceMatchStages) {
+  return [
+    ...sourceMatchStages,
+    {
+      $lookup: {
+        from: InventoryItem.collection.collectionName,
+        localField: 'line.inventoryItemId',
+        foreignField: '_id',
+        as: 'item',
+      },
+    },
+    { $unwind: { path: '$item', preserveNullAndEmptyArrays: true } },
+    {
+      $lookup: {
+        from: CylinderType.collection.collectionName,
+        localField: 'item.cylinderTypeId',
+        foreignField: '_id',
+        as: 'cylinderType',
+      },
+    },
+    { $unwind: { path: '$cylinderType', preserveNullAndEmptyArrays: true } },
+    {
+      $group: {
+        _id: '$customerId',
+        quantityKg: {
+          $sum: {
+            $multiply: ['$line.quantity', { $ifNull: ['$cylinderType.capacityKg', 0] }],
+          },
+        },
+      },
+    },
+  ];
+}
+
+async function customerSalesRows() {
+  return Sale.aggregate([
+    { $match: activeSaleMatch() },
+    {
+      $group: {
+        _id: '$customerId',
+        salesAmount: {
+          $sum: {
+            $subtract: ['$totalAmount', { $ifNull: ['$returnedAmount', 0] }],
+          },
+        },
+        saleCount: { $sum: 1 },
+      },
+    },
+  ]);
+}
+
+async function customerSoldKgRows() {
+  return Sale.aggregate(
+    kgFromLinesPipeline([
+      { $match: activeSaleMatch() },
+      { $unwind: '$lineItems' },
+      { $addFields: { line: '$lineItems' } },
+    ])
+  );
+}
+
+async function customerReturnedKgRows() {
+  return SalesReturn.aggregate(
+    kgFromLinesPipeline([
+      {
+        $lookup: {
+          from: Sale.collection.collectionName,
+          localField: 'originalSaleId',
+          foreignField: '_id',
+          as: 'sale',
+        },
+      },
+      { $unwind: '$sale' },
+      { $match: { 'sale.saleStatus': { $nin: ['cancelled', 'draft'] } } },
+      { $unwind: '$returnItems' },
+      { $addFields: { line: '$returnItems', customerId: '$customerId' } },
+    ])
+  );
+}
+
+async function purchaseTotals() {
+  const rows = await LPGReceipt.aggregate([
+    { $match: { receiptStatus: { $ne: 'pending' } } },
+    {
+      $group: {
+        _id: null,
+        purchaseAmount: {
+          $sum: {
+            $cond: [
+              { $gt: ['$totalPurchaseAmount', 0] },
+              '$totalPurchaseAmount',
+              {
+                $multiply: [
+                  '$receivedQuantityKg',
+                  { $ifNull: ['$purchaseRatePerKg', 0] },
+                ],
+              },
+            ],
+          },
+        },
+        purchasedKg: { $sum: '$receivedQuantityKg' },
+      },
+    },
+  ]);
+  return {
+    purchaseAmount: roundMoney(rows[0]?.purchaseAmount),
+    purchasedKg: roundMoney(rows[0]?.purchasedKg),
+  };
+}
+
+function moneyField(label, amount) {
+  const value = roundMoney(amount);
+  return {
+    label,
+    amount: value,
+    formattedAmount: formatRs(value),
+  };
+}
+
+async function buildTradingProfit() {
+  const [purchases, salesRows, soldKgRows, returnedKgRows] = await Promise.all([
+    purchaseTotals(),
+    customerSalesRows(),
+    customerSoldKgRows(),
+    customerReturnedKgRows(),
+  ]);
+
+  const soldKgByCustomer = new Map(
+    soldKgRows.filter((row) => row._id).map((row) => [String(row._id), Number(row.quantityKg) || 0])
+  );
+  const returnedKgByCustomer = new Map(
+    returnedKgRows.filter((row) => row._id).map((row) => [String(row._id), Number(row.quantityKg) || 0])
+  );
+
+  const customers = [];
+  let totalSalesAmount = 0;
+  let totalSoldKg = 0;
+  const drafts = [];
+
+  for (const row of salesRows) {
+    if (!row._id) continue;
+    const customerId = String(row._id);
+    const salesAmount = roundMoney(row.salesAmount);
+    const soldKg = Math.max(
+      0,
+      roundMoney((soldKgByCustomer.get(customerId) || 0) - (returnedKgByCustomer.get(customerId) || 0))
+    );
+    totalSalesAmount = roundMoney(totalSalesAmount + salesAmount);
+    totalSoldKg = roundMoney(totalSoldKg + soldKg);
+    drafts.push({
+      customerId: row._id,
+      salesAmount,
+      saleCount: row.saleCount || 0,
+      soldQuantityKg: soldKg,
+    });
+  }
+
+  // Split the real purchase bill by kg sold. This keeps profit equal to
+  // selling minus purchasing, even when sold kg and purchased kg differ.
+  const purchaseSharePerKg = totalSoldKg > 0 ? purchases.purchaseAmount / totalSoldKg : 0;
+  const averagePurchaseRatePerKg = purchases.purchasedKg > 0
+    ? purchases.purchaseAmount / purchases.purchasedKg
+    : 0;
+
+  for (const draft of drafts) {
+    const purchaseCostAmount = roundMoney(draft.soldQuantityKg * purchaseSharePerKg);
+    customers.push({
+      ...draft,
+      purchaseCostAmount,
+      profitAmount: roundMoney(draft.salesAmount - purchaseCostAmount),
+    });
+  }
+
+  const overallProfitAmount = roundMoney(totalSalesAmount - purchases.purchaseAmount);
+  const marginPercent = totalSalesAmount > 0
+    ? roundPercent((overallProfitAmount / totalSalesAmount) * 100)
+    : 0;
+
+  const ranked = customers
+    .sort((left, right) => {
+      if (right.profitAmount !== left.profitAmount) return right.profitAmount - left.profitAmount;
+      return right.salesAmount - left.salesAmount;
+    })
+    .slice(0, 3);
+
+  const profiles = await Customer.find({ _id: { $in: ranked.map((row) => row.customerId) } })
+    .select('customerCode customerName')
+    .lean();
+  const profileById = new Map(profiles.map((customer) => [String(customer._id), customer]));
+
+  return {
+    title: 'Overall Profit',
+    subtitle: 'Selling minus LPG purchasing. Expenses are not included.',
+    formula: 'Total selling − total purchasing',
+    totalSelling: {
+      ...moneyField('Total Selling', totalSalesAmount),
+      description: 'Invoices minus returns',
+    },
+    totalPurchasing: {
+      ...moneyField('Total Purchasing', purchases.purchaseAmount),
+      quantityKg: purchases.purchasedKg,
+      description: 'LPG bought from suppliers',
+    },
+    gasSold: {
+      label: 'Gas Sold',
+      quantityKg: totalSoldKg,
+      averagePurchaseRatePerKg: roundMoney(averagePurchaseRatePerKg),
+      formattedAveragePurchaseRate: `${formatRs(averagePurchaseRatePerKg)} / kg`,
+    },
+    overallProfit: {
+      ...moneyField('Overall Profit', overallProfitAmount),
+      marginPercent,
+      marginLabel: `${marginPercent}% of selling`,
+    },
+    topCustomers: {
+      title: 'Top Customers by Profit',
+      subtitle: 'The three customers the plant earns the most from. Purchase cost is each customer’s share of LPG purchases, split by kg sold.',
+      limit: 3,
+      items: ranked.map((row, index) => {
+        const profile = profileById.get(String(row.customerId));
+        const customerMargin = row.salesAmount > 0
+          ? roundPercent((row.profitAmount / row.salesAmount) * 100)
+          : 0;
+        return {
+          rank: index + 1,
+          customerId: row.customerId,
+          customerCode: profile?.customerCode || '',
+          customerName: profile?.customerName || '',
+          saleCount: row.saleCount,
+          soldQuantityKg: row.soldQuantityKg,
+          salesAmount: row.salesAmount,
+          formattedSalesAmount: formatRs(row.salesAmount),
+          purchaseCostAmount: row.purchaseCostAmount,
+          formattedPurchaseCostAmount: formatRs(row.purchaseCostAmount),
+          profitAmount: row.profitAmount,
+          formattedProfitAmount: formatRs(row.profitAmount),
+          marginPercent: customerMargin,
+          marginLabel: `${customerMargin}%`,
+        };
+      }),
+    },
+  };
+}
+
 async function getOperationsOverview(query = {}) {
   const days = Math.min(90, Math.max(1, Number(query.days) || 7));
   const alertLimit = Math.min(50, Math.max(1, Number(query.alertLimit) || 10));
   const recentLimit = Math.min(20, Math.max(1, Number(query.recentLimit) || 5));
   const now = new Date();
 
-  const [kpis, salesPaymentTrend, lowStockAlerts, recentSales, recentPayments] = await Promise.all([
+  const [kpis, salesPaymentTrend, lowStockAlerts, recentSales, recentPayments, overallProfit] = await Promise.all([
     buildKpis(days),
     buildSalesPaymentTrend(days),
     buildLowStockAlerts(alertLimit),
     buildRecentSales(recentLimit),
     buildRecentPayments(recentLimit),
+    buildTradingProfit(),
   ]);
 
   return {
@@ -476,6 +725,7 @@ async function getOperationsOverview(query = {}) {
     lowStockAlerts,
     recentSales,
     recentPayments,
+    overallProfit,
   };
 }
 
@@ -484,7 +734,12 @@ async function getInventoryAlerts(query = {}) {
   return buildLowStockAlerts(alertLimit);
 }
 
+async function getTradingProfit() {
+  return buildTradingProfit();
+}
+
 module.exports = {
   getOperationsOverview,
   getInventoryAlerts,
+  getTradingProfit,
 };

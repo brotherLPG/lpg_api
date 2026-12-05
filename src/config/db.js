@@ -24,9 +24,10 @@ async function connectDB() {
       .connect(env.mongodbUrl, {
         maxPoolSize: 5,
         minPoolSize: 0,
-        serverSelectionTimeoutMS: 8000,
-        socketTimeoutMS: 20000,
-        maxIdleTimeMS: 10000,
+        connectTimeoutMS: 60000,
+        serverSelectionTimeoutMS: 20000,
+        socketTimeoutMS: 120000,
+        maxIdleTimeMS: 60000,
       })
       .then(async (connection) => {
         try {

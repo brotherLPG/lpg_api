@@ -13,3 +13,8 @@ exports.getInventoryAlerts = asyncHandler(async (req, res) => {
   const data = await dashboardService.getInventoryAlerts(query);
   send(res, 200, 'Low-stock alerts fetched', data);
 });
+
+exports.getTradingProfit = asyncHandler(async (req, res) => {
+  const data = await dashboardService.getTradingProfit();
+  send(res, 200, 'Overall profit fetched', data);
+});

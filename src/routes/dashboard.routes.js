@@ -26,4 +26,10 @@ router.get(
   dashboardController.getInventoryAlerts
 );
 
+router.get(
+  '/profit',
+  authorize('reports.read'),
+  dashboardController.getTradingProfit
+);
+
 module.exports = router;
