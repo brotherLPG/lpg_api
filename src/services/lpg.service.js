@@ -341,6 +341,7 @@ function invalidateOps() {
   cache.delByPrefix('payments:');
   cache.delByPrefix('suppliers:');
   cache.delByPrefix('accounts:');
+  cache.delByPrefix('reports:summary:');
 }
 
 async function withTransaction(work) {

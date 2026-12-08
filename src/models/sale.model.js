@@ -91,6 +91,7 @@ const saleSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+saleSchema.index({ invoiceDate: 1, saleStatus: 1, customerId: 1 });
 saleSchema.index({ customerId: 1, invoiceDate: -1 });
 saleSchema.index({ paymentStatus: 1, saleStatus: 1 });
 saleSchema.index({ saleType: 1, invoiceDate: -1 });

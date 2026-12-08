@@ -8,7 +8,8 @@
     "dev": "nodemon server.js",
     "seed": "node src/jobs/seed.js",
     "import:months": "node src/jobs/importMonths.js",
-    "import:september": "node src/jobs/importSeptember.js"
+    "import:september": "node src/jobs/importSeptember.js",
+    "test:summary": "node src/services/summaryReport.math.test.js"
   },
   "keywords": ["lpg", "erp", "mongoose"],
   "author": "",

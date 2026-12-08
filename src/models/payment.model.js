@@ -105,6 +105,7 @@ paymentSchema.index({ supplierId: 1, paymentDate: -1 });
 paymentSchema.index({ saleId: 1 });
 paymentSchema.index({ lpgReceiptId: 1 });
 paymentSchema.index({ accountId: 1, paymentDate: -1 });
+paymentSchema.index({ paymentDate: 1, paymentType: 1, paymentStatus: 1 });
 paymentSchema.index({ paymentType: 1, paymentStatus: 1 });
 
 module.exports = mongoose.model('Payment', paymentSchema);

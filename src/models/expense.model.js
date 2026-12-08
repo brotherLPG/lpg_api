@@ -67,6 +67,7 @@ const expenseSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+expenseSchema.index({ expenseDate: 1 });
 expenseSchema.index({ expenseCategoryId: 1, expenseDate: -1 });
 expenseSchema.index({ paidFromAccountId: 1, expenseDate: -1 });
 expenseSchema.index({ expenseStatus: 1, expenseDate: -1 });

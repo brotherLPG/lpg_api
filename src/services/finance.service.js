@@ -162,6 +162,7 @@ function invalidateFinance() {
   cache.delByPrefix('payments:');
   cache.delByPrefix('expenses:');
   cache.delByPrefix('lpg-receipts:');
+  cache.delByPrefix('reports:summary:');
 }
 
 async function withTransaction(work) {

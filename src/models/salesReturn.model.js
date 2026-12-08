@@ -67,6 +67,7 @@ const salesReturnSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+salesReturnSchema.index({ returnDate: 1, customerId: 1 });
 salesReturnSchema.index({ customerId: 1, returnDate: -1 });
 salesReturnSchema.index({ originalSaleId: 1 });
 

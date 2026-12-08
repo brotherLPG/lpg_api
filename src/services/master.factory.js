@@ -63,6 +63,7 @@ function createMasterService({
 
   function invalidate(id) {
     cache.delByPrefix(cachePrefix);
+    cache.delByPrefix('reports:summary:');
     if (id) {
       cache.del(`${cachePrefix}${id}`);
     }
