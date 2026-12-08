@@ -1,5 +1,5 @@
 const { createMasterController } = require('./master.controller');
-const { receipt, filling } = require('../services/lpg.service');
+const { receipt, filling, gasLeak, gasReserve } = require('../services/lpg.service');
 
 const receiptController = createMasterController(receipt, {
   singular: 'LPG receipt',
@@ -11,4 +11,14 @@ const fillingController = createMasterController(filling, {
   plural: 'Filling batches',
 });
 
-module.exports = { receiptController, fillingController };
+const gasLeakController = createMasterController(gasLeak, {
+  singular: 'Gas leak',
+  plural: 'Gas leaks',
+});
+
+const gasReserveController = createMasterController(gasReserve, {
+  singular: 'Gas reserve',
+  plural: 'Gas reserves',
+});
+
+module.exports = { receiptController, fillingController, gasLeakController, gasReserveController };

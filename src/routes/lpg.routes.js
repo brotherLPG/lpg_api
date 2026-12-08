@@ -1,6 +1,6 @@
 const { createMasterRouter } = require('./master.router');
-const { receiptController, fillingController } = require('../controllers/lpg.controller');
-const { lpgReceipt, fillingBatch } = require('../validations/lpg.validation');
+const { receiptController, fillingController, gasLeakController, gasReserveController } = require('../controllers/lpg.controller');
+const { lpgReceipt, fillingBatch, gasLeak, gasReserve } = require('../validations/lpg.validation');
 
 const lpgReceipts = createMasterRouter({
   moduleName: 'lpg-receipts',
@@ -16,4 +16,18 @@ const fillingBatches = createMasterRouter({
   allowDelete: false,
 });
 
-module.exports = { lpgReceipts, fillingBatches };
+const gasLeaks = createMasterRouter({
+  moduleName: 'lpg-receipts',
+  controller: gasLeakController,
+  schemas: gasLeak,
+  allowDelete: false,
+});
+
+const gasReserves = createMasterRouter({
+  moduleName: 'filling-batches',
+  controller: gasReserveController,
+  schemas: gasReserve,
+  allowDelete: false,
+});
+
+module.exports = { lpgReceipts, fillingBatches, gasLeaks, gasReserves };

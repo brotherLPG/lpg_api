@@ -30,6 +30,9 @@ const lpgReceiptSchema = new mongoose.Schema(
       required: [true, 'receivedQuantityKg is required'],
       min: [0.01, 'receivedQuantityKg must be greater than 0'],
     },
+    // Gas lost while unloading. The tank receives receivedQuantityKg − leakQuantityKg.
+    leakQuantityKg: { type: Number, min: 0, default: 0 },
+    netQuantityKg: { type: Number, min: 0, default: 0 },
     purchaseRatePerKg: { type: Number, min: 0, default: 0 },
     totalPurchaseAmount: { type: Number, min: 0, default: 0 },
     paidAmount: { type: Number, min: 0, default: 0 },

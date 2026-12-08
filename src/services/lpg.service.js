@@ -2,6 +2,8 @@ const mongoose = require('mongoose');
 const {
   LPGReceipt,
   FillingBatch,
+  GasLeak,
+  GasReserve,
   Supplier,
   StorageTank,
   CylinderType,
@@ -15,7 +17,7 @@ const { parsePagination, paginated } = require('../utils/pagination');
 const { peekSequentialCode, useSequentialCode } = require('../utils/nextCode');
 const { writeAudit } = require('./audit.service');
 const { receiptFinance } = require('./finance.service');
-const { recomputeTankCosts } = require('./gasCost.service');
+const { quoteLeakCost, recomputeTankCosts } = require('./gasCost.service');
 const {
   operationKey,
   findApplied,
@@ -51,6 +53,31 @@ function roundMoney(value) {
 
 function computePurchaseAmount(quantityKg, rate) {
   return roundMoney(quantityKg * (rate || 0));
+}
+
+function receiptStockKg(receivedQuantityKg, leakQuantityKg) {
+  const billed = roundMoney(receivedQuantityKg);
+  const leak = roundMoney(leakQuantityKg || 0);
+  if (leak < 0) {
+    throw new ApiError(400, 'Leak quantity cannot be negative');
+  }
+  if (!(billed > 0)) {
+    throw new ApiError(400, 'Received quantity must be greater than 0');
+  }
+  if (leak >= billed) {
+    throw new ApiError(400, 'Leak quantity must be less than the supplier quantity');
+  }
+  return {
+    receivedQuantityKg: billed,
+    leakQuantityKg: leak,
+    netQuantityKg: roundMoney(billed - leak),
+  };
+}
+
+function storedReceiptNetKg(doc) {
+  if (!doc) return 0;
+  if (doc.netQuantityKg != null && doc.netQuantityKg !== '') return roundMoney(doc.netQuantityKg);
+  return roundMoney((Number(doc.receivedQuantityKg) || 0) - (Number(doc.leakQuantityKg) || 0));
 }
 
 function paymentStatusLabel(status) {
@@ -161,6 +188,10 @@ function toReceiptItem(doc) {
     receivedAt: doc.receivedAt,
     truckRegistrationNumber: doc.truckRegistrationNumber || '',
     receivedQuantityKg: doc.receivedQuantityKg,
+    leakQuantityKg: roundMoney(doc.leakQuantityKg || 0),
+    netQuantityKg: doc.netQuantityKg != null && doc.netQuantityKg !== ''
+      ? roundMoney(doc.netQuantityKg)
+      : roundMoney((Number(doc.receivedQuantityKg) || 0) - (Number(doc.leakQuantityKg) || 0)),
     purchaseRatePerKg: doc.purchaseRatePerKg || 0,
     totalPurchaseAmount: doc.totalPurchaseAmount || 0,
     paidAmount: roundMoney(doc.paidAmount || 0),
@@ -233,6 +264,7 @@ function sourceFillingLines(doc) {
     cylinderCount: doc.cylinderCount,
     targetFillWeightKg: doc.targetFillWeightKg,
     residualRecoveredKg: doc.residualRecoveredKg || 0,
+    reserveGasKg: doc.reserveGasKg || 0,
     actualLpgUsedKg: doc.actualLpgUsedKg,
   }];
 }
@@ -246,6 +278,9 @@ function mapFillingLine(line) {
   const actualLpgUsedKg = line.actualLpgUsedKg != null
     ? roundMoney(line.actualLpgUsedKg)
     : expectedFillKg;
+  const reserveGasKg = line.reserveGasKg != null && line.reserveGasKg !== ''
+    ? roundMoney(line.reserveGasKg)
+    : roundMoney(Math.max(0, actualLpgUsedKg + residualRecoveredKg - expectedFillKg));
 
   return {
     cylinderTypeId: type?._id || line.cylinderTypeId || null,
@@ -262,6 +297,7 @@ function mapFillingLine(line) {
     targetFillWeightKg,
     expectedFillKg,
     residualRecoveredKg,
+    reserveGasKg,
     actualLpgUsedKg,
   };
 }
@@ -275,6 +311,7 @@ function toFillingItem(doc) {
   const cylinderCount = lines.reduce((sum, line) => sum + line.cylinderCount, 0);
   const expectedFillKg = roundMoney(lines.reduce((sum, line) => sum + line.expectedFillKg, 0));
   const residualRecoveredKg = roundMoney(lines.reduce((sum, line) => sum + line.residualRecoveredKg, 0));
+  const reserveGasKg = roundMoney(lines.reduce((sum, line) => sum + (line.reserveGasKg || 0), 0));
   const actualLpgUsedKg = roundMoney(lines.reduce((sum, line) => sum + line.actualLpgUsedKg, 0));
   const cylinderTypeName = lines.length > 1
     ? lines
@@ -291,6 +328,7 @@ function toFillingItem(doc) {
     targetFillWeightKg: first.targetFillWeightKg ?? doc.targetFillWeightKg,
     expectedFillKg,
     residualRecoveredKg,
+    reserveGasKg,
     actualLpgUsedKg,
     lines,
     remarks: doc.remarks || '',
@@ -768,6 +806,11 @@ async function listFillings(query) {
               $cond: [{ $ne: ['$batchStatus', 'pending'] }, { $ifNull: ['$residualRecoveredKg', 0] }, 0],
             },
           },
+          totalReserveGasKg: {
+            $sum: {
+              $cond: [{ $ne: ['$batchStatus', 'pending'] }, { $ifNull: ['$reserveGasKg', 0] }, 0],
+            },
+          },
           completed: {
             $sum: { $cond: [{ $ne: ['$batchStatus', 'pending'] }, 1, 0] },
           },
@@ -785,6 +828,7 @@ async function listFillings(query) {
     totalBatches: 0,
     totalQuantityKg: 0,
     totalResidualRecoveredKg: 0,
+    totalReserveGasKg: 0,
     completed: 0,
   };
 
@@ -794,6 +838,7 @@ async function listFillings(query) {
       totalBatches: stats.totalBatches || 0,
       totalQuantityKg: roundMoney(stats.totalQuantityKg || 0),
       totalResidualRecoveredKg: roundMoney(stats.totalResidualRecoveredKg || 0),
+      totalReserveGasKg: roundMoney(stats.totalReserveGasKg || 0),
       completed: stats.completed || 0,
       pending,
     },
@@ -826,7 +871,8 @@ async function createReceipt(body, req) {
     await assertTank(tank._id, session);
 
     const receiptNumber = await assignNumber(LPGReceipt, 'receiptNumber', 'RCP', body.receiptNumber, session);
-    const receivedQuantityKg = body.receivedQuantityKg;
+    const stock = receiptStockKg(body.receivedQuantityKg, body.leakQuantityKg);
+    const receivedQuantityKg = stock.receivedQuantityKg;
     const purchaseRatePerKg = body.purchaseRatePerKg;
     const receiptStatus = resolveReceiptStatus(body, 'confirmed');
     const totalPurchaseAmount = computePurchaseAmount(receivedQuantityKg, purchaseRatePerKg);
@@ -841,6 +887,8 @@ async function createReceipt(body, req) {
       supplierId: body.supplierId,
       storageTankId: tank._id,
       receivedQuantityKg,
+      leakQuantityKg: stock.leakQuantityKg,
+      netQuantityKg: stock.netQuantityKg,
       purchaseRatePerKg,
       totalPurchaseAmount,
       paidAmount: amountPaid,
@@ -861,7 +909,7 @@ async function createReceipt(body, req) {
     const [doc] = await LPGReceipt.create([payload], { session });
     let quantityAfterKg = quantityBeforeKg;
     if (receiptStatus === 'confirmed') {
-      const updatedTank = await incrementTank(tank._id, receivedQuantityKg, session);
+      const updatedTank = await incrementTank(tank._id, stock.netQuantityKg, session);
       quantityAfterKg = updatedTank.currentQuantityKg;
       if (amountPaid > 0) {
         await receiptFinance.postSupplierPayment({
@@ -959,10 +1007,12 @@ async function updateReceipt(id, body, req) {
     const nextSupplierId = body.supplierId || existing.supplierId;
     const nextTankId = body.storageTankId || existing.storageTankId;
     const nextQty = body.receivedQuantityKg ?? existing.receivedQuantityKg;
+    const nextLeak = body.leakQuantityKg !== undefined ? body.leakQuantityKg : (existing.leakQuantityKg || 0);
+    const nextStock = receiptStockKg(nextQty, nextLeak);
     const nextRate = body.purchaseRatePerKg ?? existing.purchaseRatePerKg;
     const previousStatus = receiptStatusOf(existing);
     const nextStatus = resolveReceiptStatus(body, previousStatus);
-    const nextTotal = computePurchaseAmount(nextQty, nextRate);
+    const nextTotal = computePurchaseAmount(nextStock.receivedQuantityKg, nextRate);
     const wantsAmountPaid = body.amountPaid !== undefined || body.payment?.paymentAmount !== undefined;
     const nextPaidAmount = wantsAmountPaid
       ? pickReceiptAmountPaid(body, existing.paidAmount || 0)
@@ -982,7 +1032,8 @@ async function updateReceipt(id, body, req) {
       throw new ApiError(400, 'Amount paid cannot exceed purchase total');
     }
 
-    const qtyChanged = nextQty !== existing.receivedQuantityKg;
+    const previousNetKg = storedReceiptNetKg(existing);
+    const qtyChanged = nextStock.netQuantityKg !== previousNetKg;
     const tankChanged = String(nextTankId) !== String(existing.storageTankId);
     const wasConfirmed = previousStatus === 'confirmed';
     const willConfirm = nextStatus === 'confirmed';
@@ -995,14 +1046,14 @@ async function updateReceipt(id, body, req) {
     }
 
     if (wasConfirmed && willConfirm && (qtyChanged || tankChanged)) {
-      await decrementTank(existing.storageTankId, existing.receivedQuantityKg, session);
+      await decrementTank(existing.storageTankId, previousNetKg, session);
       await assertTank(nextTankId, session);
-      await incrementTank(nextTankId, nextQty, session);
+      await incrementTank(nextTankId, nextStock.netQuantityKg, session);
     } else if (!wasConfirmed && willConfirm) {
       await assertTank(nextTankId, session);
-      await incrementTank(nextTankId, nextQty, session);
+      await incrementTank(nextTankId, nextStock.netQuantityKg, session);
     } else if (wasConfirmed && !willConfirm) {
-      await decrementTank(existing.storageTankId, existing.receivedQuantityKg, session);
+      await decrementTank(existing.storageTankId, previousNetKg, session);
     }
 
     const oldValues = {
@@ -1015,7 +1066,9 @@ async function updateReceipt(id, body, req) {
     existing.receiptNumber = body.receiptNumber || existing.receiptNumber;
     existing.supplierId = nextSupplierId;
     existing.storageTankId = nextTankId;
-    existing.receivedQuantityKg = nextQty;
+    existing.receivedQuantityKg = nextStock.receivedQuantityKg;
+    existing.leakQuantityKg = nextStock.leakQuantityKg;
+    existing.netQuantityKg = nextStock.netQuantityKg;
     existing.purchaseRatePerKg = nextRate;
     existing.totalPurchaseAmount = nextTotal;
     existing.paidAmount = nextPaidAmount;
@@ -1150,43 +1203,70 @@ function resolveFillingQty(body, cylinderType, existing) {
 
   const residualProvided = valueProvided(body.residualRecoveredKg);
   const actualProvided = valueProvided(body.actualLpgUsedKg);
+  const reserveProvided = valueProvided(body.reserveGasKg);
 
-  let residualRecoveredKg;
-  let actualLpgUsedKg;
-  if (actualProvided) {
-    actualLpgUsedKg = Number(body.actualLpgUsedKg);
-    residualRecoveredKg = residualProvided
-      ? Number(body.residualRecoveredKg)
-      : roundMoney(Math.max(0, expectedFillKg - actualLpgUsedKg));
-  } else if (residualProvided) {
-    residualRecoveredKg = Number(body.residualRecoveredKg);
-    actualLpgUsedKg = roundMoney(expectedFillKg - residualRecoveredKg);
-  } else {
-    // Line was sent with neither field: first fill. Do not keep an older leftover.
+  let residualRecoveredKg = 0;
+  let reserveGasKg = 0;
+  let actualLpgUsedKg = expectedFillKg;
+
+  if (!residualProvided && !actualProvided && !reserveProvided) {
+    // First fill. Do not keep an older leftover or reserve.
     residualRecoveredKg = 0;
+    reserveGasKg = 0;
     actualLpgUsedKg = expectedFillKg;
+  } else if (actualProvided && !residualProvided && !reserveProvided) {
+    actualLpgUsedKg = Number(body.actualLpgUsedKg);
+    if (actualLpgUsedKg > expectedFillKg) {
+      residualRecoveredKg = 0;
+      reserveGasKg = roundMoney(actualLpgUsedKg - expectedFillKg);
+    } else {
+      residualRecoveredKg = roundMoney(Math.max(0, expectedFillKg - actualLpgUsedKg));
+      reserveGasKg = 0;
+    }
+  } else {
+    residualRecoveredKg = residualProvided ? Number(body.residualRecoveredKg) : 0;
+    reserveGasKg = reserveProvided ? Number(body.reserveGasKg) : 0;
+    const computed = roundMoney(expectedFillKg - residualRecoveredKg + reserveGasKg);
+    if (actualProvided) {
+      actualLpgUsedKg = Number(body.actualLpgUsedKg);
+      if (Math.abs(roundMoney(actualLpgUsedKg) - computed) > 0.01) {
+        fail(`tank usage must equal expected fill − residual + reserve (${computed} KG)`);
+      }
+    } else {
+      actualLpgUsedKg = computed;
+    }
   }
 
   residualRecoveredKg = roundMoney(residualRecoveredKg);
+  reserveGasKg = roundMoney(reserveGasKg);
   actualLpgUsedKg = roundMoney(actualLpgUsedKg);
 
   if (residualRecoveredKg < 0) {
     fail('residual recovered cannot be negative');
   }
-  if (residualRecoveredKg >= expectedFillKg) {
-    fail('residual recovered must be less than expected fill (count × fill weight)');
+  if (reserveGasKg < 0) {
+    fail('reserve gas cannot be negative');
+  }
+  if (residualRecoveredKg > expectedFillKg) {
+    fail('residual recovered cannot exceed expected fill (count × fill weight)');
   }
   if (actualLpgUsedKg <= 0) {
     fail('actual LPG used must be greater than 0');
   }
-  if (actualProvided && residualProvided) {
-    const sum = roundMoney(actualLpgUsedKg + residualRecoveredKg);
-    if (Math.abs(sum - expectedFillKg) > 0.01) {
-      fail(`actual LPG used (${actualLpgUsedKg}) + residual (${residualRecoveredKg}) must equal expected fill ${expectedFillKg}`);
-    }
+  const accounted = roundMoney(residualRecoveredKg + actualLpgUsedKg);
+  const required = roundMoney(expectedFillKg + reserveGasKg);
+  if (Math.abs(accounted - required) > 0.01) {
+    fail(`residual (${residualRecoveredKg}) + tank usage (${actualLpgUsedKg}) must equal expected fill + reserve (${required})`);
   }
 
-  return { cylinderCount: Number(cylinderCount), targetFillWeightKg, expectedFillKg, residualRecoveredKg, actualLpgUsedKg };
+  return {
+    cylinderCount: Number(cylinderCount),
+    targetFillWeightKg,
+    expectedFillKg,
+    residualRecoveredKg,
+    reserveGasKg,
+    actualLpgUsedKg,
+  };
 }
 
 function rawLinesFromBody(body) {
@@ -1197,6 +1277,7 @@ function rawLinesFromBody(body) {
       cylinderCount: body.cylinderCount,
       targetFillWeightKg: body.targetFillWeightKg,
       residualRecoveredKg: body.residualRecoveredKg,
+      reserveGasKg: body.reserveGasKg,
       actualLpgUsedKg: body.actualLpgUsedKg,
     }];
   }
@@ -1210,6 +1291,7 @@ function storedLines(doc) {
       cylinderCount: line.cylinderCount,
       targetFillWeightKg: line.targetFillWeightKg,
       residualRecoveredKg: Number(line.residualRecoveredKg) || 0,
+      reserveGasKg: Number(line.reserveGasKg) || 0,
       actualLpgUsedKg: line.actualLpgUsedKg,
     }));
   }
@@ -1219,6 +1301,7 @@ function storedLines(doc) {
     cylinderCount: doc.cylinderCount,
     targetFillWeightKg: doc.targetFillWeightKg,
     residualRecoveredKg: Number(doc.residualRecoveredKg) || 0,
+    reserveGasKg: Number(doc.reserveGasKg) || 0,
     actualLpgUsedKg: doc.actualLpgUsedKg,
   }];
 }
@@ -1231,6 +1314,9 @@ function summarizeLines(lines) {
   const residualRecoveredKg = roundMoney(
     lines.reduce((sum, line) => sum + Number(line.residualRecoveredKg || 0), 0)
   );
+  const reserveGasKg = roundMoney(
+    lines.reduce((sum, line) => sum + Number(line.reserveGasKg || 0), 0)
+  );
   const actualLpgUsedKg = roundMoney(
     lines.reduce((sum, line) => sum + Number(line.actualLpgUsedKg || 0), 0)
   );
@@ -1241,6 +1327,7 @@ function summarizeLines(lines) {
     targetFillWeightKg: Number(lines[0]?.targetFillWeightKg) || 0,
     expectedFillKg,
     residualRecoveredKg,
+    reserveGasKg,
     actualLpgUsedKg,
     cylinderTypeId: lines[0]?.cylinderTypeId || null,
   };
@@ -1253,6 +1340,7 @@ function linesSignature(lines) {
       Number(line.cylinderCount),
       roundMoney(line.targetFillWeightKg),
       roundMoney(line.residualRecoveredKg || 0),
+      roundMoney(line.reserveGasKg || 0),
       roundMoney(line.actualLpgUsedKg),
     ].join(':'))
     .sort()
@@ -1285,6 +1373,7 @@ async function resolveBatchLines(body, session, existingDoc) {
       cylinderCount: qty.cylinderCount,
       targetFillWeightKg: qty.targetFillWeightKg,
       residualRecoveredKg: qty.residualRecoveredKg,
+      reserveGasKg: qty.reserveGasKg,
       actualLpgUsedKg: qty.actualLpgUsedKg,
     });
   }
@@ -1330,6 +1419,7 @@ async function createFilling(body, req) {
       cylinderCount: summary.cylinderCount,
       targetFillWeightKg: summary.targetFillWeightKg,
       residualRecoveredKg: summary.residualRecoveredKg,
+      reserveGasKg: summary.reserveGasKg,
       actualLpgUsedKg: summary.actualLpgUsedKg,
       fillingDate: body.fillingDate,
       operatorEmployeeId: body.operatorEmployeeId,
@@ -1373,6 +1463,7 @@ async function createFilling(body, req) {
         quantityAfterKg,
         expectedFillKg: summary.expectedFillKg,
         residualRecoveredKg: summary.residualRecoveredKg,
+        reserveGasKg: summary.reserveGasKg,
         lpgUsedKg: summary.actualLpgUsedKg,
         lineCount: summary.lines.length,
         applied: batchStatus === 'completed',
@@ -1478,6 +1569,7 @@ async function updateFilling(id, body, req) {
     existing.cylinderCount = summary.cylinderCount;
     existing.targetFillWeightKg = summary.targetFillWeightKg;
     existing.residualRecoveredKg = summary.residualRecoveredKg;
+    existing.reserveGasKg = summary.reserveGasKg;
     existing.actualLpgUsedKg = summary.actualLpgUsedKg;
     existing.operatorEmployeeId = nextEmployeeId;
     existing.batchStatus = nextStatus;
@@ -1522,6 +1614,473 @@ async function updateFilling(id, body, req) {
   return getFillingById(result);
 }
 
+function assertLeakDate(value, label = 'Leak date') {
+  const date = value ? new Date(value) : new Date();
+  if (Number.isNaN(date.getTime())) {
+    throw new ApiError(400, `${label} is not valid`);
+  }
+  const endOfToday = new Date();
+  endOfToday.setHours(23, 59, 59, 999);
+  if (date > endOfToday) {
+    throw new ApiError(400, `${label} cannot be in the future. Use the day it happened, even if you are writing it today.`);
+  }
+  return date;
+}
+
+function toGasLeakItem(doc) {
+  const tank = doc.storageTankId && doc.storageTankId.tankCode ? doc.storageTankId : null;
+  return {
+    _id: doc._id,
+    leakNumber: doc.leakNumber,
+    leakedAt: doc.leakedAt,
+    leakQuantityKg: roundMoney(doc.leakQuantityKg),
+    costPerKg: Number(doc.costPerKg) || 0,
+    lossAmount: roundMoney(doc.lossAmount || 0),
+    remarks: doc.remarks || '',
+    storageTankId: tank?._id || doc.storageTankId || null,
+    tankName: tank?.tankName || '',
+    tank: tank
+      ? {
+          _id: tank._id,
+          tankCode: tank.tankCode,
+          tankName: tank.tankName,
+          currentQuantityKg: tank.currentQuantityKg,
+          capacityKg: tank.capacityKg,
+        }
+      : null,
+    recordedByUserId: doc.recordedByUserId,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+  };
+}
+
+async function getGasLeakById(id) {
+  const doc = await GasLeak.findById(id).populate('storageTankId', 'tankCode tankName capacityKg currentQuantityKg tankStatus');
+  if (!doc) throw new ApiError(404, 'Gas leak not found');
+  return toGasLeakItem(doc);
+}
+
+async function listGasLeaks(query) {
+  const { page, limit, skip } = parsePagination(query);
+  const filter = applyDateRange({}, 'leakedAt', query);
+  if (query.storageTankId) filter.storageTankId = query.storageTankId;
+  if (query.search) {
+    const search = query.search.trim();
+    filter.$or = [
+      { leakNumber: { $regex: search, $options: 'i' } },
+      { remarks: { $regex: search, $options: 'i' } },
+    ];
+  }
+  const [items, total] = await Promise.all([
+    GasLeak.find(filter)
+      .populate('storageTankId', 'tankCode tankName capacityKg currentQuantityKg tankStatus')
+      .sort({ leakedAt: -1, createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+    GasLeak.countDocuments(filter),
+  ]);
+  return paginated(items.map(toGasLeakItem), total, page, limit);
+}
+
+async function createGasLeak(body, req) {
+  const operationId = operationKey(req, body);
+  if (operationId) {
+    const replay = await replayIfApplied(operationId, getGasLeakById);
+    if (replay) return replay;
+  }
+
+  let result;
+  try {
+    result = await withTransaction(async (session) => {
+      if (operationId) {
+        const prior = await findApplied(operationId, session);
+        if (prior?.entityId) return { replayId: prior.entityId };
+      }
+      const tankId = await resolveTankId(body.storageTankId, session);
+      const tank = await StorageTank.findById(tankId).session(session);
+      const leakQuantityKg = roundMoney(body.leakQuantityKg);
+      if (!(leakQuantityKg > 0)) throw new ApiError(400, 'Leak quantity must be greater than 0');
+      if (leakQuantityKg > roundMoney(tank.currentQuantityKg || 0)) {
+        throw new ApiError(400, 'Leak quantity is greater than the gas still in the tank');
+      }
+      const leakedAt = assertLeakDate(body.leakedAt);
+      const quote = await quoteLeakCost(tank._id, {
+        leakedAt,
+        leakQuantityKg,
+        createdAt: new Date(),
+      }, session);
+      const leakNumber = await assignNumber(GasLeak, 'leakNumber', 'LKG', body.leakNumber, session);
+      const payload = {
+        leakNumber,
+        storageTankId: tank._id,
+        leakQuantityKg,
+        costPerKg: quote.costPerKg,
+        lossAmount: quote.lossAmount,
+        leakedAt,
+        remarks: body.remarks || '',
+        recordedByUserId: req.user._id,
+        ...(operationId ? { clientOperationId: operationId } : {}),
+      };
+      const [doc] = await GasLeak.create([payload], { session });
+      const updatedTank = await decrementTank(tank._id, leakQuantityKg, session);
+      await recomputeTankCosts([tank._id], session);
+      await writeAudit({
+        req,
+        session,
+        actionName: 'create',
+        moduleName: 'lpg-receipts',
+        entityName: 'GasLeak',
+        entityId: doc._id,
+        newValues: { ...payload, tankQuantityAfterKg: updatedTank.currentQuantityKg },
+      });
+      if (operationId) {
+        await remember(session, {
+          operationId,
+          entity: 'gas-leaks',
+          action: 'create',
+          entityId: doc._id,
+        });
+      }
+      return doc._id;
+    });
+  } catch (error) {
+    if (operationId && isOperationConflict(error)) {
+      const replay = await replayIfApplied(operationId, getGasLeakById);
+      if (replay) return replay;
+    }
+    throw error;
+  }
+
+  if (result?.replayId) return getGasLeakById(result.replayId);
+  invalidateOps();
+  return getGasLeakById(result);
+}
+
+async function updateGasLeak(id, body, req) {
+  const operationId = operationKey(req, body);
+  if (operationId) {
+    const replay = await replayIfApplied(operationId, getGasLeakById);
+    if (replay) return replay;
+  }
+
+  let result;
+  try {
+    result = await withTransaction(async (session) => {
+      if (operationId) {
+        const prior = await findApplied(operationId, session);
+        if (prior?.entityId) return { replayId: prior.entityId };
+      }
+      const existing = await GasLeak.findById(id).session(session);
+      if (!existing) throw new ApiError(404, 'Gas leak not found');
+      const nextTankId = body.storageTankId || existing.storageTankId;
+      const nextKg = roundMoney(body.leakQuantityKg ?? existing.leakQuantityKg);
+      if (!(nextKg > 0)) throw new ApiError(400, 'Leak quantity must be greater than 0');
+      const nextDate = body.leakedAt !== undefined ? assertLeakDate(body.leakedAt) : existing.leakedAt;
+      const sameTank = String(nextTankId) === String(existing.storageTankId);
+      const oldKg = roundMoney(existing.leakQuantityKg);
+
+      if (sameTank) {
+        const delta = roundMoney(nextKg - oldKg);
+        if (delta > 0) await decrementTank(existing.storageTankId, delta, session);
+        else if (delta < 0) await incrementTank(existing.storageTankId, roundMoney(-delta), session);
+      } else {
+        await incrementTank(existing.storageTankId, oldKg, session);
+        await assertTank(nextTankId, session);
+        await decrementTank(nextTankId, nextKg, session);
+      }
+
+      const quote = await quoteLeakCost(nextTankId, {
+        leakedAt: nextDate,
+        leakQuantityKg: nextKg,
+        ignoreLeakId: existing._id,
+        createdAt: existing.createdAt,
+      }, session);
+      existing.storageTankId = nextTankId;
+      existing.leakQuantityKg = nextKg;
+      existing.costPerKg = quote.costPerKg;
+      existing.lossAmount = quote.lossAmount;
+      existing.leakedAt = nextDate;
+      if (body.remarks !== undefined) existing.remarks = body.remarks;
+      if (body.leakNumber) existing.leakNumber = body.leakNumber;
+      if (operationId) existing.clientOperationId = operationId;
+      await existing.save({ session });
+      await recomputeTankCosts([existing.storageTankId, nextTankId], session);
+      await writeAudit({
+        req,
+        session,
+        actionName: 'update',
+        moduleName: 'lpg-receipts',
+        entityName: 'GasLeak',
+        entityId: existing._id,
+        oldValues: { leakQuantityKg: oldKg },
+        newValues: body,
+      });
+      if (operationId) {
+        await remember(session, {
+          operationId,
+          entity: 'gas-leaks',
+          action: 'update',
+          entityId: existing._id,
+        });
+      }
+      return existing._id;
+    });
+  } catch (error) {
+    if (operationId && isOperationConflict(error)) {
+      const replay = await replayIfApplied(operationId, getGasLeakById);
+      if (replay) return replay;
+    }
+    throw error;
+  }
+
+  if (result?.replayId) return getGasLeakById(result.replayId);
+  invalidateOps();
+  return getGasLeakById(result);
+}
+
+async function getGasLeakFormOptions(query = {}) {
+  const tankId = await resolveTankId(query.storageTankId);
+  return quoteLeakCost(tankId, {
+    leakedAt: query.leakedAt || new Date(),
+    leakQuantityKg: query.leakQuantityKg,
+    ignoreLeakId: query.ignoreId,
+  });
+}
+
+const gasLeak = {
+  create: createGasLeak,
+  list: listGasLeaks,
+  getById: getGasLeakById,
+  update: updateGasLeak,
+  getFormOptions: getGasLeakFormOptions,
+};
+
+function toGasReserveItem(doc) {
+  const tank = doc.storageTankId && doc.storageTankId.tankCode ? doc.storageTankId : null;
+  return {
+    _id: doc._id,
+    reserveNumber: doc.reserveNumber,
+    reservedAt: doc.reservedAt,
+    reserveQuantityKg: roundMoney(doc.reserveQuantityKg),
+    costPerKg: Number(doc.costPerKg) || 0,
+    valueAmount: roundMoney(doc.valueAmount || 0),
+    remarks: doc.remarks || '',
+    storageTankId: tank?._id || doc.storageTankId || null,
+    tankName: tank?.tankName || '',
+    recordedByUserId: doc.recordedByUserId,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+  };
+}
+
+async function getGasReserveById(id) {
+  const doc = await GasReserve.findById(id).populate('storageTankId', 'tankCode tankName capacityKg currentQuantityKg tankStatus');
+  if (!doc) throw new ApiError(404, 'Gas reserve not found');
+  return toGasReserveItem(doc);
+}
+
+async function listGasReserves(query) {
+  const { page, limit, skip } = parsePagination(query);
+  const filter = applyDateRange({}, 'reservedAt', query);
+  if (query.storageTankId) filter.storageTankId = query.storageTankId;
+  if (query.search) {
+    const search = query.search.trim();
+    filter.$or = [
+      { reserveNumber: { $regex: search, $options: 'i' } },
+      { remarks: { $regex: search, $options: 'i' } },
+    ];
+  }
+  const [items, total] = await Promise.all([
+    GasReserve.find(filter)
+      .populate('storageTankId', 'tankCode tankName capacityKg currentQuantityKg tankStatus')
+      .sort({ reservedAt: -1, createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+    GasReserve.countDocuments(filter),
+  ]);
+  return paginated(items.map(toGasReserveItem), total, page, limit);
+}
+
+async function createGasReserve(body, req) {
+  const operationId = operationKey(req, body);
+  if (operationId) {
+    const replay = await replayIfApplied(operationId, getGasReserveById);
+    if (replay) return replay;
+  }
+
+  let result;
+  try {
+    result = await withTransaction(async (session) => {
+      if (operationId) {
+        const prior = await findApplied(operationId, session);
+        if (prior?.entityId) return { replayId: prior.entityId };
+      }
+      const tankId = await resolveTankId(body.storageTankId, session);
+      const tank = await StorageTank.findById(tankId).session(session);
+      const reserveQuantityKg = roundMoney(body.reserveQuantityKg);
+      if (!(reserveQuantityKg > 0)) throw new ApiError(400, 'Reserve quantity must be greater than 0');
+      if (reserveQuantityKg > roundMoney(tank.currentQuantityKg || 0)) {
+        throw new ApiError(400, 'Reserve quantity is greater than the gas still in the tank');
+      }
+      const reservedAt = assertLeakDate(body.reservedAt, 'Reserve date');
+      const quote = await quoteLeakCost(tank._id, {
+        leakedAt: reservedAt,
+        leakQuantityKg: reserveQuantityKg,
+        createdAt: new Date(),
+      }, session);
+      const reserveNumber = await assignNumber(GasReserve, 'reserveNumber', 'RSV', body.reserveNumber, session);
+      const payload = {
+        reserveNumber,
+        storageTankId: tank._id,
+        reserveQuantityKg,
+        costPerKg: quote.costPerKg,
+        valueAmount: quote.lossAmount,
+        reservedAt,
+        remarks: body.remarks || '',
+        recordedByUserId: req.user._id,
+        ...(operationId ? { clientOperationId: operationId } : {}),
+      };
+      const [doc] = await GasReserve.create([payload], { session });
+      const updatedTank = await decrementTank(tank._id, reserveQuantityKg, session);
+      await recomputeTankCosts([tank._id], session);
+      await writeAudit({
+        req,
+        session,
+        actionName: 'create',
+        moduleName: 'filling-batches',
+        entityName: 'GasReserve',
+        entityId: doc._id,
+        newValues: { ...payload, tankQuantityAfterKg: updatedTank.currentQuantityKg },
+      });
+      if (operationId) {
+        await remember(session, {
+          operationId,
+          entity: 'gas-reserves',
+          action: 'create',
+          entityId: doc._id,
+        });
+      }
+      return doc._id;
+    });
+  } catch (error) {
+    if (operationId && isOperationConflict(error)) {
+      const replay = await replayIfApplied(operationId, getGasReserveById);
+      if (replay) return replay;
+    }
+    throw error;
+  }
+
+  if (result?.replayId) return getGasReserveById(result.replayId);
+  invalidateOps();
+  return getGasReserveById(result);
+}
+
+async function updateGasReserve(id, body, req) {
+  const operationId = operationKey(req, body);
+  if (operationId) {
+    const replay = await replayIfApplied(operationId, getGasReserveById);
+    if (replay) return replay;
+  }
+
+  let result;
+  try {
+    result = await withTransaction(async (session) => {
+      if (operationId) {
+        const prior = await findApplied(operationId, session);
+        if (prior?.entityId) return { replayId: prior.entityId };
+      }
+      const existing = await GasReserve.findById(id).session(session);
+      if (!existing) throw new ApiError(404, 'Gas reserve not found');
+      const nextTankId = body.storageTankId || existing.storageTankId;
+      const nextKg = roundMoney(body.reserveQuantityKg ?? existing.reserveQuantityKg);
+      if (!(nextKg > 0)) throw new ApiError(400, 'Reserve quantity must be greater than 0');
+      const nextDate = body.reservedAt !== undefined ? assertLeakDate(body.reservedAt, 'Reserve date') : existing.reservedAt;
+      const sameTank = String(nextTankId) === String(existing.storageTankId);
+      const oldKg = roundMoney(existing.reserveQuantityKg);
+
+      if (sameTank) {
+        const delta = roundMoney(nextKg - oldKg);
+        if (delta > 0) await decrementTank(existing.storageTankId, delta, session);
+        else if (delta < 0) await incrementTank(existing.storageTankId, roundMoney(-delta), session);
+      } else {
+        await incrementTank(existing.storageTankId, oldKg, session);
+        await assertTank(nextTankId, session);
+        await decrementTank(nextTankId, nextKg, session);
+      }
+
+      const quote = await quoteLeakCost(nextTankId, {
+        leakedAt: nextDate,
+        leakQuantityKg: nextKg,
+        ignoreReserveId: existing._id,
+        createdAt: existing.createdAt,
+      }, session);
+      existing.storageTankId = nextTankId;
+      existing.reserveQuantityKg = nextKg;
+      existing.costPerKg = quote.costPerKg;
+      existing.valueAmount = quote.lossAmount;
+      existing.reservedAt = nextDate;
+      if (body.remarks !== undefined) existing.remarks = body.remarks;
+      if (body.reserveNumber) existing.reserveNumber = body.reserveNumber;
+      if (operationId) existing.clientOperationId = operationId;
+      await existing.save({ session });
+      await recomputeTankCosts([existing.storageTankId, nextTankId], session);
+      await writeAudit({
+        req,
+        session,
+        actionName: 'update',
+        moduleName: 'filling-batches',
+        entityName: 'GasReserve',
+        entityId: existing._id,
+        oldValues: { reserveQuantityKg: oldKg },
+        newValues: body,
+      });
+      if (operationId) {
+        await remember(session, {
+          operationId,
+          entity: 'gas-reserves',
+          action: 'update',
+          entityId: existing._id,
+        });
+      }
+      return existing._id;
+    });
+  } catch (error) {
+    if (operationId && isOperationConflict(error)) {
+      const replay = await replayIfApplied(operationId, getGasReserveById);
+      if (replay) return replay;
+    }
+    throw error;
+  }
+
+  if (result?.replayId) return getGasReserveById(result.replayId);
+  invalidateOps();
+  return getGasReserveById(result);
+}
+
+async function getGasReserveFormOptions(query = {}) {
+  const tankId = await resolveTankId(query.storageTankId);
+  const quote = await quoteLeakCost(tankId, {
+    leakedAt: query.reservedAt || new Date(),
+    leakQuantityKg: query.reserveQuantityKg,
+    ignoreReserveId: query.ignoreId,
+  });
+  return {
+    costPerKg: quote.costPerKg,
+    valueAmount: quote.lossAmount,
+    stockKg: quote.stockKg,
+  };
+}
+
+const gasReserve = {
+  create: createGasReserve,
+  list: listGasReserves,
+  getById: getGasReserveById,
+  update: updateGasReserve,
+  getFormOptions: getGasReserveFormOptions,
+};
+
 const receipt = {
   create: createReceipt,
   list: listReceipts,
@@ -1541,4 +2100,6 @@ const filling = {
 module.exports = {
   receipt,
   filling,
+  gasLeak,
+  gasReserve,
 };

@@ -12,6 +12,8 @@ const {
   StorageTank,
   InventoryItem,
   Supplier,
+  GasLeak,
+  GasReserve,
 } = require('../models');
 const math = require('./summaryReport.math');
 
@@ -137,7 +139,7 @@ async function loadFacts(resolved) {
     paymentFilter.customerId = resolved.customerId;
   }
 
-  const [sales, returns, receipts, fills, expenses, payments, customers, cylinderTypes, tanks] = await Promise.all([
+  const [sales, returns, receipts, fills, expenses, payments, customers, cylinderTypes, tanks, leaks, reserves] = await Promise.all([
     Sale.find(saleFilter)
       .select('customerId invoiceDate saleType invoiceNumber saleNumber subtotalAmount tradeDiscountAmount taxAmount totalAmount lineItems')
       .lean(),
@@ -165,6 +167,12 @@ async function loadFacts(resolved) {
     Customer.find().select('customerCode customerName').sort({ customerName: 1 }).limit(5000).lean(),
     CylinderType.find().select('typeName typeCode capacityKg isActive').sort({ capacityKg: 1, typeName: 1 }).lean(),
     StorageTank.find().select('tankCode tankName').sort({ tankName: 1 }).lean(),
+    GasLeak.find({ leakedAt: { $lt: historyEnd } })
+      .select('leakedAt leakQuantityKg costPerKg lossAmount storageTankId')
+      .lean(),
+    GasReserve.find({ reservedAt: { $lt: historyEnd } })
+      .select('reservedAt reserveQuantityKg costPerKg valueAmount storageTankId')
+      .lean(),
   ]);
 
   const itemIds = new Set();
@@ -250,6 +258,22 @@ async function loadFacts(resolved) {
     receipts: deduped.receipts,
     costReceipts: deduped.receipts,
     fills,
+    reserves: reserves.map((reserve) => ({
+      id: String(reserve._id),
+      reservedAt: reserve.reservedAt,
+      reserveQuantityKg: reserve.reserveQuantityKg,
+      costPerKg: reserve.costPerKg,
+      valueAmount: reserve.valueAmount,
+      storageTankId: reserve.storageTankId ? String(reserve.storageTankId) : '',
+    })),
+    leaks: leaks.map((leak) => ({
+      id: String(leak._id),
+      leakedAt: leak.leakedAt,
+      leakQuantityKg: leak.leakQuantityKg,
+      costPerKg: leak.costPerKg,
+      lossAmount: leak.lossAmount,
+      storageTankId: leak.storageTankId ? String(leak.storageTankId) : '',
+    })),
     expenses: expenses.map((expense) => ({
       id: String(expense._id),
       expenseNumber: expense.expenseNumber,

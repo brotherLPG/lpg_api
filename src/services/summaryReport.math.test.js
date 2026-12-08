@@ -58,6 +58,8 @@ function baseFacts(extra) {
     costReceipts: extra.costReceipts || extra.receipts || [],
     fills: extra.fills || [],
     expenses: extra.expenses || [],
+    leaks: extra.leaks || [],
+    reserves: extra.reserves || [],
     payments: extra.payments || [],
     receiptStats: extra.receiptStats || { excludedDuplicate: 0 },
   };
@@ -536,6 +538,52 @@ function testTaxDiscountAndProfitAfterExpenses() {
   assert.notStrictEqual(built.report.profitAfterOperatingExpenses.label, 'Net Profit');
 }
 
+function testGasLeakReducesProfit() {
+  const { period, comparison } = monthPeriod();
+  const built = buildSummaryFromFacts(baseFacts({
+    period,
+    comparison,
+    receipts: [{
+      id: 'r-leak',
+      supplierId: 's1',
+      receivedAt: '2026-12-01T04:00:00.000Z',
+      receivedQuantityKg: 1000,
+      purchaseRatePerKg: 200,
+      totalPurchaseAmount: 200000,
+      receiptStatus: 'confirmed',
+      supplierInvoiceNumber: 'LEAK-RATE',
+    }],
+    sales: [
+      sale({
+        id: 'sold',
+        customerId: 'cust-a',
+        customerName: 'Alpha',
+        when: '2026-12-02T04:00:00.000Z',
+        qty: 1,
+        price: 3000,
+        capacity: 10,
+      }),
+    ],
+    expenses: [{
+      id: 'ex-dec',
+      expenseDate: '2026-12-03T04:00:00.000Z',
+      expenseAmount: 100,
+      expenseNumber: 'EXP-12',
+    }],
+    leaks: [{
+      id: 'leak-1',
+      leakedAt: '2026-12-04T07:00:00.000Z',
+      leakQuantityKg: 5,
+      costPerKg: 200,
+      lossAmount: 1000,
+      storageTankId: 'tank-1',
+    }],
+  }));
+  const gross = built.report.kpis.grossProfit.amount;
+  assert.strictEqual(built.report.profitAfterOperatingExpenses.gasLeakLoss, 1000);
+  assert.strictEqual(built.report.profitAfterOperatingExpenses.amount, gross - 100 - 1000);
+}
+
 function testWeekAndGroupBy() {
   const week = resolvePeriod({ preset: 'week' }, NOW);
   assert.strictEqual(week.startDate, '2026-12-07');
@@ -558,6 +606,7 @@ function main() {
   testPeriodsAndTimezone();
   testBranchRejection();
   testTaxDiscountAndProfitAfterExpenses();
+  testGasLeakReducesProfit();
   testWeekAndGroupBy();
   console.log('summaryReport.math.test.js: all checks passed');
 }

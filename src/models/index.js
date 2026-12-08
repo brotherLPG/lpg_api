@@ -13,6 +13,8 @@ const Employee = require('./employee.model');
 const Account = require('./account.model');
 const ExpenseCategory = require('./expenseCategory.model');
 const LPGReceipt = require('./lpgReceipt.model');
+const GasLeak = require('./gasLeak.model');
+const GasReserve = require('./gasReserve.model');
 const FillingBatch = require('./fillingBatch.model');
 const Sale = require('./sale.model');
 const SalesReturn = require('./salesReturn.model');
@@ -40,6 +42,8 @@ module.exports = {
   Account,
   ExpenseCategory,
   LPGReceipt,
+  GasLeak,
+  GasReserve,
   FillingBatch,
   Sale,
   SalesReturn,

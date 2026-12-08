@@ -40,6 +40,7 @@ const receiptCreateBody = {
   supplierId: objectId,
   storageTankId: objectId.optional(),
   receivedQuantityKg: positiveKg,
+  leakQuantityKg: nonNegative.optional(),
   purchaseRatePerKg: nonNegative,
   truckRegistrationNumber: z.string().trim().min(3).max(40),
   receivedAt: optionalDate,
@@ -56,6 +57,7 @@ const receiptUpdateBody = {
   supplierId: objectId.optional(),
   storageTankId: objectId.optional(),
   receivedQuantityKg: positiveKg.optional(),
+  leakQuantityKg: nonNegative.optional(),
   purchaseRatePerKg: nonNegative.optional(),
   truckRegistrationNumber: z.string().trim().min(3).max(40).optional(),
   receivedAt: optionalDate,
@@ -72,6 +74,7 @@ const fillingLine = z.object({
   cylinderCount: z.coerce.number().int().min(1),
   targetFillWeightKg: positiveKg,
   residualRecoveredKg: nonNegative.optional(),
+  reserveGasKg: nonNegative.optional(),
   actualLpgUsedKg: positiveKg.optional(),
 });
 
@@ -97,6 +100,7 @@ const fillingCreateBody = z.object({
   cylinderCount: z.coerce.number().int().min(1).optional(),
   targetFillWeightKg: positiveKg.optional(),
   residualRecoveredKg: nonNegative.optional(),
+  reserveGasKg: nonNegative.optional(),
   actualLpgUsedKg: positiveKg.optional(),
   lines: z.array(fillingLine).min(1).max(20).optional(),
   fillingDate: z.coerce.date(),
@@ -138,6 +142,7 @@ const fillingUpdateBody = z.object({
   cylinderCount: z.coerce.number().int().min(1).optional(),
   targetFillWeightKg: positiveKg.optional(),
   residualRecoveredKg: nonNegative.optional(),
+  reserveGasKg: nonNegative.optional(),
   actualLpgUsedKg: positiveKg.optional(),
   lines: z.array(fillingLine).min(1).max(20).optional(),
   fillingDate: optionalDate,
@@ -188,4 +193,66 @@ const fillingBatch = {
   idParam: idParamSchema,
 };
 
-module.exports = { lpgReceipt, fillingBatch };
+const gasLeakCreateBody = z.object({
+  leakNumber: optionalCode,
+  storageTankId: objectId.optional(),
+  leakQuantityKg: positiveKg,
+  leakedAt: z.coerce.date(),
+  remarks: z.string().trim().max(1000).optional(),
+});
+
+const gasLeakUpdateBody = z.object({
+  leakNumber: optionalCode,
+  storageTankId: objectId.optional(),
+  leakQuantityKg: positiveKg.optional(),
+  leakedAt: optionalDate,
+  remarks: z.string().trim().max(1000).optional(),
+});
+
+const gasLeak = {
+  create: z.object({ body: gasLeakCreateBody }),
+  update: z.object({
+    params: z.object({ id: objectId }),
+    body: atLeastOneField(gasLeakUpdateBody),
+  }),
+  list: listMasterQuery({
+    storageTankId: objectId.optional(),
+    date: z.coerce.date().optional(),
+    startDate: z.coerce.date().optional(),
+    endDate: z.coerce.date().optional(),
+  }),
+  idParam: idParamSchema,
+};
+
+const gasReserveCreateBody = z.object({
+  reserveNumber: optionalCode,
+  storageTankId: objectId.optional(),
+  reserveQuantityKg: positiveKg,
+  reservedAt: z.coerce.date(),
+  remarks: z.string().trim().max(1000).optional(),
+});
+
+const gasReserveUpdateBody = z.object({
+  reserveNumber: optionalCode,
+  storageTankId: objectId.optional(),
+  reserveQuantityKg: positiveKg.optional(),
+  reservedAt: optionalDate,
+  remarks: z.string().trim().max(1000).optional(),
+});
+
+const gasReserve = {
+  create: z.object({ body: gasReserveCreateBody }),
+  update: z.object({
+    params: z.object({ id: objectId }),
+    body: atLeastOneField(gasReserveUpdateBody),
+  }),
+  list: listMasterQuery({
+    storageTankId: objectId.optional(),
+    date: z.coerce.date().optional(),
+    startDate: z.coerce.date().optional(),
+    endDate: z.coerce.date().optional(),
+  }),
+  idParam: idParamSchema,
+};
+
+module.exports = { lpgReceipt, fillingBatch, gasLeak, gasReserve };

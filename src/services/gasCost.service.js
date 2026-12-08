@@ -1,4 +1,4 @@
-const { LPGReceipt, FillingBatch, StorageTank, SystemSetting } = require('../models');
+const { LPGReceipt, FillingBatch, GasLeak, GasReserve, StorageTank, SystemSetting } = require('../models');
 
 const DEFAULT_SALE_PROFIT_PER_KG = 15;
 const KG_EPSILON = 0.0001;
@@ -68,18 +68,41 @@ function replayGasCost(events) {
   };
 }
 
-function eventsFromHistory(receipts, batches) {
+function eventsFromHistory(receipts, batches, leaks = [], reserves = []) {
   const events = [];
   for (const receipt of receipts) {
     if ((receipt.receiptStatus || 'confirmed') === 'pending') continue;
-    const kg = Number(receipt.receivedQuantityKg) || 0;
+    const billed = Number(receipt.receivedQuantityKg) || 0;
+    const leak = Number(receipt.leakQuantityKg) || 0;
+    const kg = billed - leak;
     if (kg <= 0) continue;
+    const billedValue = billed * (Number(receipt.purchaseRatePerKg) || 0);
     events.push({
       at: receipt.receivedAt,
       createdAt: receipt.createdAt,
       kind: 'in',
       kg,
-      rate: Number(receipt.purchaseRatePerKg) || 0,
+      rate: billedValue / kg,
+    });
+  }
+  for (const leak of leaks) {
+    const kg = Number(leak.leakQuantityKg) || 0;
+    if (kg <= 0) continue;
+    events.push({
+      at: leak.leakedAt,
+      createdAt: leak.createdAt,
+      kind: 'out',
+      kg,
+    });
+  }
+  for (const reserve of reserves) {
+    const kg = Number(reserve.reserveQuantityKg) || 0;
+    if (kg <= 0) continue;
+    events.push({
+      at: reserve.reservedAt,
+      createdAt: reserve.createdAt,
+      kind: 'out',
+      kg,
     });
   }
   for (const batch of batches) {
@@ -96,23 +119,70 @@ function eventsFromHistory(receipts, batches) {
   return events;
 }
 
-async function recomputeTankCost(tankId, session) {
+function eventOrder(left, right) {
+  const leftAt = new Date(left.at).getTime() || 0;
+  const rightAt = new Date(right.at).getTime() || 0;
+  if (leftAt !== rightAt) return leftAt - rightAt;
+  if (left.kind !== right.kind) return left.kind === 'in' ? -1 : 1;
+  const leftCreated = new Date(left.createdAt).getTime() || 0;
+  const rightCreated = new Date(right.createdAt).getTime() || 0;
+  return leftCreated - rightCreated;
+}
+
+function costBefore(events, at, createdAt) {
+  const marker = { at, createdAt: createdAt || new Date(), kind: 'out', kg: 0 };
+  const prior = events.filter((event) => eventOrder(event, marker) < 0);
+  return replayGasCost(prior);
+}
+
+async function loadTankCostEvents(tankId, session, options = {}) {
+  const ignoreLeakId = options.ignoreLeakId;
+  const ignoreReserveId = options.ignoreReserveId;
   const receiptQuery = LPGReceipt.find({
     storageTankId: tankId,
     receiptStatus: { $ne: 'pending' },
-  }).select('receivedAt createdAt receivedQuantityKg purchaseRatePerKg receiptStatus');
+  }).select('receivedAt createdAt receivedQuantityKg leakQuantityKg purchaseRatePerKg receiptStatus');
   const batchQuery = FillingBatch.find({
     storageTankId: tankId,
     batchStatus: { $ne: 'pending' },
   }).select('fillingDate createdAt actualLpgUsedKg batchStatus');
-
+  const leakQuery = GasLeak.find({ storageTankId: tankId }).select('leakedAt createdAt leakQuantityKg');
+  const reserveQuery = GasReserve.find({ storageTankId: tankId }).select('reservedAt createdAt reserveQuantityKg');
   if (session) {
     receiptQuery.session(session);
     batchQuery.session(session);
+    leakQuery.session(session);
+    reserveQuery.session(session);
   }
+  const [receipts, batches, leaks, reserves] = await Promise.all([
+    receiptQuery.lean(),
+    batchQuery.lean(),
+    leakQuery.lean(),
+    reserveQuery.lean(),
+  ]);
+  const visibleLeaks = ignoreLeakId
+    ? leaks.filter((leak) => String(leak._id) !== String(ignoreLeakId))
+    : leaks;
+  const visibleReserves = ignoreReserveId
+    ? reserves.filter((reserve) => String(reserve._id) !== String(ignoreReserveId))
+    : reserves;
+  return eventsFromHistory(receipts, batches, visibleLeaks, visibleReserves);
+}
 
-  const [receipts, batches] = await Promise.all([receiptQuery.lean(), batchQuery.lean()]);
-  const cost = replayGasCost(eventsFromHistory(receipts, batches));
+async function quoteLeakCost(tankId, { leakedAt, leakQuantityKg = 0, ignoreLeakId, ignoreReserveId, createdAt } = {}, session) {
+  const events = await loadTankCostEvents(tankId, session, { ignoreLeakId, ignoreReserveId });
+  const cost = costBefore(events, leakedAt || new Date(), createdAt);
+  const kg = roundMoney(Number(leakQuantityKg) || 0);
+  const costPerKg = cost.averageCostPerKg;
+  return {
+    costPerKg,
+    lossAmount: roundMoney(kg * costPerKg),
+    stockKg: cost.stockKg,
+  };
+}
+
+async function recomputeTankCost(tankId, session) {
+  const cost = replayGasCost(await loadTankCostEvents(tankId, session));
   const update = StorageTank.findByIdAndUpdate(
     tankId,
     {
@@ -203,6 +273,7 @@ async function getSaleGasRate() {
 module.exports = {
   DEFAULT_SALE_PROFIT_PER_KG,
   replayGasCost,
+  quoteLeakCost,
   recomputeTankCost,
   recomputeTankCosts,
   getSaleGasRate,

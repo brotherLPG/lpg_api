@@ -22,6 +22,12 @@ const fillingLineSchema = new mongoose.Schema(
       min: [0, 'residualRecoveredKg cannot be negative'],
       default: 0,
     },
+    // Extra kilograms filled above the cylinder's expected weight.
+    reserveGasKg: {
+      type: Number,
+      min: [0, 'reserveGasKg cannot be negative'],
+      default: 0,
+    },
     actualLpgUsedKg: {
       type: Number,
       required: [true, 'actualLpgUsedKg is required'],
@@ -74,6 +80,11 @@ const fillingBatchSchema = new mongoose.Schema(
     residualRecoveredKg: {
       type: Number,
       min: [0, 'residualRecoveredKg cannot be negative'],
+      default: 0,
+    },
+    reserveGasKg: {
+      type: Number,
+      min: [0, 'reserveGasKg cannot be negative'],
       default: 0,
     },
     actualLpgUsedKg: {

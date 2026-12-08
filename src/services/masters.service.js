@@ -341,6 +341,7 @@ async function getTankDashboard(query = {}) {
     installationDate: tank.installationDate,
     capacityKg: tank.capacityKg,
     currentQuantityKg: tank.currentQuantityKg,
+    averageCostPerKg: tank.averageCostPerKg || 0,
     minimumSafeQuantityKg: tank.minimumSafeQuantityKg,
     maximumSafeQuantityKg: tank.maximumSafeQuantityKg,
     fillPercent: level.fillPercent,
@@ -351,6 +352,10 @@ async function getTankDashboard(query = {}) {
       receiptNumber: receipt.receiptNumber,
       receivedAt: receipt.receivedAt,
       receivedQuantityKg: receipt.receivedQuantityKg,
+      leakQuantityKg: receipt.leakQuantityKg || 0,
+      netQuantityKg: receipt.netQuantityKg != null
+        ? receipt.netQuantityKg
+        : (Number(receipt.receivedQuantityKg) || 0) - (Number(receipt.leakQuantityKg) || 0),
       supplierId: receipt.supplierId?._id || receipt.supplierId,
       supplierName: receipt.supplierId?.supplierName || '',
     })),

@@ -7,7 +7,7 @@ const { settingsRouter, notificationRouter, auditRouter } = require('./system.ro
 const dashboardRoutes = require('./dashboard.routes');
 const summaryReportRoutes = require('./summaryReport.routes');
 const masters = require('./masters.routes');
-const { lpgReceipts, fillingBatches } = require('./lpg.routes');
+const { lpgReceipts, fillingBatches, gasLeaks, gasReserves } = require('./lpg.routes');
 const { sales, salesReturns, payments, expenses } = require('./finance.routes');
 const logRoutes = require('./log.routes');
 
@@ -34,6 +34,8 @@ router.use('/expense-categories', masters.expenseCategories);
 router.use('/maintenance-records', masters.maintenanceRecords);
 router.use('/assets', masters.assets);
 router.use('/lpg-receipts', lpgReceipts);
+router.use('/gas-leaks', gasLeaks);
+router.use('/gas-reserves', gasReserves);
 router.use('/filling-batches', fillingBatches);
 router.use('/sales', sales);
 router.use('/sales-returns', salesReturns);
