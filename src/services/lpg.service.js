@@ -1921,9 +1921,6 @@ async function createGasReserve(body, req) {
       const tank = await StorageTank.findById(tankId).session(session);
       const reserveQuantityKg = roundMoney(body.reserveQuantityKg);
       if (!(reserveQuantityKg > 0)) throw new ApiError(400, 'Reserve quantity must be greater than 0');
-      if (reserveQuantityKg > roundMoney(tank.currentQuantityKg || 0)) {
-        throw new ApiError(400, 'Reserve quantity is greater than the gas still in the tank');
-      }
       const reservedAt = assertLeakDate(body.reservedAt, 'Reserve date');
       const quote = await quoteLeakCost(tank._id, {
         leakedAt: reservedAt,
@@ -1943,7 +1940,7 @@ async function createGasReserve(body, req) {
         ...(operationId ? { clientOperationId: operationId } : {}),
       };
       const [doc] = await GasReserve.create([payload], { session });
-      const updatedTank = await decrementTank(tank._id, reserveQuantityKg, session);
+      const updatedTank = await incrementTank(tank._id, reserveQuantityKg, session);
       await recomputeTankCosts([tank._id], session);
       await writeAudit({
         req,
@@ -2002,12 +1999,12 @@ async function updateGasReserve(id, body, req) {
 
       if (sameTank) {
         const delta = roundMoney(nextKg - oldKg);
-        if (delta > 0) await decrementTank(existing.storageTankId, delta, session);
-        else if (delta < 0) await incrementTank(existing.storageTankId, roundMoney(-delta), session);
+        if (delta > 0) await incrementTank(existing.storageTankId, delta, session);
+        else if (delta < 0) await decrementTank(existing.storageTankId, roundMoney(-delta), session);
       } else {
-        await incrementTank(existing.storageTankId, oldKg, session);
+        await decrementTank(existing.storageTankId, oldKg, session);
         await assertTank(nextTankId, session);
-        await decrementTank(nextTankId, nextKg, session);
+        await incrementTank(nextTankId, nextKg, session);
       }
 
       const quote = await quoteLeakCost(nextTankId, {

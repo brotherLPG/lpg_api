@@ -1199,18 +1199,6 @@ const METHODOLOGY = [
   'Gross profit is net sales minus historical gas cost. Cost is the plant moving average at the original invoice time, replayed from receipt purchase values and filling issues. Today’s tank price, a target margin, and zero are not used as substitutes. Returns reverse the original invoice rate when that rate is known. If cost does not cover the filtered sales, profit is marked incomplete or shown as cost data unavailable.',
 ];
 
-function periodReserveValue(reserves, range, tankId) {
-  let amount = 0;
-  let kg = 0;
-  for (const reserve of reserves || []) {
-    if (!inRange(reserve.reservedAt, range)) continue;
-    if (tankId && String(reserve.storageTankId || '') !== String(tankId)) continue;
-    amount += Number(reserve.valueAmount) || 0;
-    kg += Number(reserve.reserveQuantityKg) || 0;
-  }
-  return { amount: roundMoney(amount), kg: roundKg(kg) };
-}
-
 function periodLeakLoss(leaks, range, tankId) {
   let amount = 0;
   let kg = 0;
@@ -1239,31 +1227,23 @@ function buildSummaryFromFacts(facts) {
   const profitReady = side.cost.status === 'complete' && side.gross.amount != null;
   const leakNow = periodLeakLoss(facts.leaks, facts.period, filters.storageTankId);
   const leakPrevious = previous ? periodLeakLoss(facts.leaks, facts.comparison, filters.storageTankId) : null;
-  const reserveNow = periodReserveValue(facts.reserves, facts.period, filters.storageTankId);
-  const reservePrevious = previous ? periodReserveValue(facts.reserves, facts.comparison, filters.storageTankId) : null;
   let profitAfter = null;
   if (profitReady && expensesAligned) {
-    const amount = roundMoney(side.gross.amount - side.expenses.amount - leakNow.amount - reserveNow.amount);
-    const previousAmount = comparisonOn && previous && leakPrevious && reservePrevious
-      ? roundMoney((previous.totals.profitSales - previous.totals.cogs) - previous.totals.expenses - leakPrevious.amount - reservePrevious.amount)
+    const amount = roundMoney(side.gross.amount - side.expenses.amount - leakNow.amount);
+    const previousAmount = comparisonOn && previous && leakPrevious
+      ? roundMoney((previous.totals.profitSales - previous.totals.cogs) - previous.totals.expenses - leakPrevious.amount)
       : null;
     const leakNote = leakNow.amount > 0
       ? ` Gas leak loss ${formatRs(leakNow.amount)} (${leakNow.kg.toLocaleString()} KG at the purchase rate) is included.`
-      : '';
-    const reserveNote = reserveNow.amount > 0
-      ? ` Reserve gas ${formatRs(reserveNow.amount)} (${reserveNow.kg.toLocaleString()} KG at the purchase rate) is included.`
       : '';
     profitAfter = {
       available: true,
       label: 'Profit after operating expenses',
       ...moneyMetric(amount, previousAmount, comparisonOn),
-      note: `Gross profit minus operating expenses.${leakNote}${reserveNote} This is not net profit.`,
+      note: `Gross profit minus operating expenses.${leakNote} This is not net profit.`,
       gasLeakLoss: leakNow.amount,
       formattedGasLeakLoss: formatRs(leakNow.amount),
       gasLeakKg: leakNow.kg,
-      gasReserveValue: reserveNow.amount,
-      formattedGasReserveValue: formatRs(reserveNow.amount),
-      gasReserveKg: reserveNow.kg,
     };
   } else {
     let reason = 'Cost data does not cover every filtered sale, so expenses are not subtracted.';

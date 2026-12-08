@@ -101,8 +101,9 @@ function eventsFromHistory(receipts, batches, leaks = [], reserves = []) {
     events.push({
       at: reserve.reservedAt,
       createdAt: reserve.createdAt,
-      kind: 'out',
+      kind: 'in',
       kg,
+      rate: Number(reserve.costPerKg) || 0,
     });
   }
   for (const batch of batches) {
@@ -147,7 +148,7 @@ async function loadTankCostEvents(tankId, session, options = {}) {
     batchStatus: { $ne: 'pending' },
   }).select('fillingDate createdAt actualLpgUsedKg batchStatus');
   const leakQuery = GasLeak.find({ storageTankId: tankId }).select('leakedAt createdAt leakQuantityKg');
-  const reserveQuery = GasReserve.find({ storageTankId: tankId }).select('reservedAt createdAt reserveQuantityKg');
+  const reserveQuery = GasReserve.find({ storageTankId: tankId }).select('reservedAt createdAt reserveQuantityKg costPerKg');
   if (session) {
     receiptQuery.session(session);
     batchQuery.session(session);
